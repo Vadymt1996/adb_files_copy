@@ -38,6 +38,14 @@
 - **Автодетекція смартфона**:
   - Автоматичний моніторинг підключення пристроїв через ADB, визначення моделі та статусу авторизації.
 
+## 🧱 Структура проєкту
+- `adb_files_copy.py` — головне двопанельне вікно (`ADBFileBrowserApp`, `FilePane`) та інтеграція з Windows Drag & Drop.
+- `adb_client.py` — спільний клієнт ADB (із таймаутами та явною прив'язкою `device_id`), екранування shell-команд, парсери `ls -la` / `find` та єдині категорії файлів.
+- `transfer.py` — рушій передачі файлів (`TransferEngine`, пакетний `adb push`, обхід кирилиці при `adb pull`, поблочне копіювання із захистом `SameFileError`, `SpeedTracker`).
+- `space_analyzer.py` — вікно аналізатора пам'яті смартфона (`SpaceAnalyzerDialog`).
+- `wifi_manager.py` — менеджер бездротового підключення ADB over Wi-Fi (`WiFiManagerDialog`).
+- `tests/test_core.py` — набір модульних та регресійних автотестів (`python -m unittest discover -s tests -v`).
+
 ## 📋 Вимоги
 - Python 3.10+
 - Встановлений Android SDK Platform-Tools (`adb` у системному PATH)
