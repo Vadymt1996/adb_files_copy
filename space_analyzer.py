@@ -99,6 +99,8 @@ class SpaceAnalyzerDialog(tk.Toplevel):
         self.folder_history = []
         self.is_scanning = False
         self.abort_scan = False
+        self._closed = False
+        self._item_meta = {}
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -107,9 +109,34 @@ class SpaceAnalyzerDialog(tk.Toplevel):
         self.refresh_storage_overview()
         self.scan_current_folder()
 
+    def safe_after(self, delay, callback, *args):
+        """Безпечний виклик after з фонового потоку із захистом від TclError після закриття вікна"""
+        if self._closed:
+            return
+
+        def _wrapped():
+            if self._closed:
+                return
+            try:
+                if not self.winfo_exists():
+                    return
+                callback(*args)
+            except tk.TclError:
+                pass
+
+        try:
+            if self.winfo_exists():
+                self.after(delay, _wrapped)
+        except Exception:
+            pass
+
     def on_close(self):
+        self._closed = True
         self.abort_scan = True
-        self.destroy()
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
     def _build_ui(self):
         # 1. Верхня панель (Загальна статистика пам'яті)
@@ -396,7 +423,11 @@ class SpaceAnalyzerDialog(tk.Toplevel):
     def refresh_storage_overview(self):
         """Отримує загальний розмір і зайняте місце через adb shell df -k /sdcard"""
         def task():
+            if self.abort_scan:
+                return
             ret, out, err = execute_adb_command(["shell", "df -k /sdcard 2>/dev/null"], self.device_id)
+            if self.abort_scan:
+                return
             if ret == 0 and out:
                 lines = out.strip().split("\n")
                 if len(lines) >= 2:
@@ -418,11 +449,12 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                                 f"💾 Сховище: Зайнято {format_size(used_bytes)} з {format_size(total_bytes)} "
                                 f"({pct:.1f}%) | Вільно: {format_size(avail_bytes)}"
                             )
-                            self.after(0, lambda: self._apply_storage_overview(text, pct))
+                            self.safe_after(0, lambda: self._apply_storage_overview(text, pct))
                             return
                         except Exception:
                             pass
-            self.after(0, lambda: self.lbl_storage_stats.config(text="Не вдалося отримати статистику сховища"))
+            err_detail = f": {err}" if err else ""
+            self.safe_after(0, lambda: self.lbl_storage_stats.config(text=f"Не вдалося отримати статистику сховища{err_detail}"))
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -461,24 +493,36 @@ class SpaceAnalyzerDialog(tk.Toplevel):
             self.ent_folder_path.insert(0, self.current_folder_path)
             self.scan_current_folder()
 
+    def _clear_tree_with_meta(self, tree):
+        for iid in tree.get_children():
+            self._item_meta.pop((str(tree), iid), None)
+        tree.delete(*tree.get_children())
+
     def scan_current_folder(self):
         if self.is_scanning:
             return
         self.is_scanning = True
-        self.lbl_action_status.config(text=f"⏳ Сканування папки {self.current_folder_path}...")
-        self.tree_folders.delete(*self.tree_folders.get_children())
+        self.lbl_action_status.config(text=f"⏳ Сканування папки {self.current_folder_path}...", fg="#37474F")
+        self._clear_tree_with_meta(self.tree_folders)
 
-        path = self.current_folder_path.rstrip("/")
+        path = self.current_folder_path.rstrip("/") or "/"
+        safe_path = path.replace("'", "'\\''")
 
         def task():
-            # du -d 1 -k '/path/'
-            cmd = f"du -d 1 -k '{path}/' 2>/dev/null"
+            if self.abort_scan:
+                return
+            cmd = f"du -d 1 -k '{safe_path}/' 2>/dev/null"
             ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=45)
+            if self.abort_scan:
+                return
 
             items = []
             parent_size_bytes = 0
+            error_msg = None
 
-            if ret == 0 and out:
+            if ret == -1 or (ret != 0 and not out):
+                error_msg = err or "Не вдалося виконати du на пристрої"
+            elif out:
                 lines = out.strip().split("\n")
                 raw_entries = []
                 for line in lines:
@@ -496,13 +540,13 @@ class SpaceAnalyzerDialog(tk.Toplevel):
 
                 # Визначаємо розмір батьківської папки (зазвичай останній рядок)
                 for kb, item_path in raw_entries:
-                    norm_item = item_path.rstrip("/")
+                    norm_item = item_path.rstrip("/") or "/"
                     if norm_item == path:
                         parent_size_bytes = kb * 1024
                         break
 
                 # Якщо не знайдено точного збігу, беремо суму підпапок
-                sub_entries = [e for e in raw_entries if e[1].rstrip("/") != path]
+                sub_entries = [e for e in raw_entries if (e[1].rstrip("/") or "/") != path]
                 if parent_size_bytes == 0 and sub_entries:
                     parent_size_bytes = sum(e[0] for e in sub_entries) * 1024
 
@@ -516,27 +560,40 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                         "size_str": format_size(size_bytes),
                         "pct": pct,
                         "bar": make_ascii_bar(pct),
-                        "path": item_path
+                        "path": item_path,
+                        "is_dir": True,
+                        "type": "Папка"
                     })
 
-                # Сортуємо від найбільшого до найменшого
                 items.sort(key=lambda x: x["size"], reverse=True)
 
-            self.after(0, lambda: self._apply_folder_items(items, parent_size_bytes))
+            self.safe_after(0, lambda: self._apply_folder_items(items, parent_size_bytes, error_msg))
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _apply_folder_items(self, items, parent_size_bytes):
+    def _apply_folder_items(self, items, parent_size_bytes, error_msg=None):
         self.is_scanning = False
-        self.tree_folders.delete(*self.tree_folders.get_children())
+        self._clear_tree_with_meta(self.tree_folders)
+        if error_msg:
+            self.lbl_action_status.config(text=f"⚠️ Помилка сканування {self.current_folder_path}: {error_msg}", fg="#C62828")
+            return
         for it in items:
-            self.tree_folders.insert(
+            iid = self.tree_folders.insert(
                 "",
                 "end",
                 values=(it["name"], it["size_str"], it["bar"], it["path"])
             )
+            self._item_meta[(str(self.tree_folders), iid)] = {
+                "path": it["path"],
+                "type": it["type"],
+                "is_dir": True,
+                "size": it["size"]
+            }
         total_str = format_size(parent_size_bytes) if parent_size_bytes > 0 else "0 Б"
-        self.lbl_action_status.config(text=f"Папка {self.current_folder_path}: знайдено {len(items)} підпапок загальним обсягом {total_str}")
+        self.lbl_action_status.config(
+            text=f"Папка {self.current_folder_path}: знайдено {len(items)} підпапок загальним обсягом {total_str}",
+            fg="#37474F"
+        )
 
     # ---------------- Сканування важких файлів ----------------
 
@@ -560,15 +617,22 @@ class SpaceAnalyzerDialog(tk.Toplevel):
         except ValueError:
             limit = 100
 
-        self.lbl_action_status.config(text=f"⏳ Пошук файлів понад {min_mb} МБ на пристрої...")
-        self.tree_heavy.delete(*self.tree_heavy.get_children())
+        self.lbl_action_status.config(text=f"⏳ Пошук файлів понад {min_mb} МБ на пристрої...", fg="#37474F")
+        self._clear_tree_with_meta(self.tree_heavy)
 
         def task():
+            if self.abort_scan:
+                return
             cmd = f"find /sdcard/ -type f -size +{min_mb}M -exec stat -c '%s %n' {{}} + 2>/dev/null"
             ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=60)
+            if self.abort_scan:
+                return
 
             items = []
-            if ret == 0 and out:
+            error_msg = None
+            if ret == -1:
+                error_msg = err or "Перевищено час очікування (Timeout)"
+            elif out:
                 lines = out.strip().split("\n")
                 for line in lines:
                     line = line.strip()
@@ -586,39 +650,48 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                                 "size": size_bytes,
                                 "size_str": format_size(size_bytes),
                                 "type": cat,
-                                "path": full_path
+                                "path": full_path,
+                                "is_dir": False
                             })
                         except ValueError:
                             pass
 
-                # Сортування від найбільших
                 items.sort(key=lambda x: x["size"], reverse=True)
                 if limit and len(items) > limit:
                     items = items[:limit]
 
-                # Обчислюємо відсоток відносно найбільшого файлу в списку
                 max_size = items[0]["size"] if items else 1
                 for it in items:
                     pct = (it["size"] / max_size) * 100.0
                     it["bar"] = make_ascii_bar(pct)
 
-            self.after(0, lambda: self._apply_heavy_items(items))
+            self.safe_after(0, lambda: self._apply_heavy_items(items, error_msg))
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _apply_heavy_items(self, items):
+    def _apply_heavy_items(self, items, error_msg=None):
         self.is_scanning = False
         self.btn_scan_heavy.config(state="normal")
-        self.tree_heavy.delete(*self.tree_heavy.get_children())
+        self._clear_tree_with_meta(self.tree_heavy)
+        if error_msg:
+            self.lbl_action_status.config(text=f"⚠️ Помилка пошуку важких файлів: {error_msg}", fg="#C62828")
+            return
         total_bytes = sum(it["size"] for it in items)
         for it in items:
-            self.tree_heavy.insert(
+            iid = self.tree_heavy.insert(
                 "",
                 "end",
                 values=(it["name"], it["size_str"], it["type"], it["bar"], it["path"])
             )
+            self._item_meta[(str(self.tree_heavy), iid)] = {
+                "path": it["path"],
+                "type": it["type"],
+                "is_dir": False,
+                "size": it["size"]
+            }
         self.lbl_action_status.config(
-            text=f"Знайдено {len(items)} важких файлів загальним обсягом {format_size(total_bytes)}"
+            text=f"Знайдено {len(items)} важких файлів загальним обсягом {format_size(total_bytes)}",
+            fg="#37474F"
         )
 
     # ---------------- Сканування пресетів ----------------
@@ -627,20 +700,24 @@ class SpaceAnalyzerDialog(tk.Toplevel):
         if self.is_scanning:
             return
         self.is_scanning = True
-        self.tree_presets.delete(*self.tree_presets.get_children())
-        self.lbl_preset_summary.config(text=f"⏳ Виконується сканування обраного пресету...")
-        self.lbl_action_status.config(text=f"⏳ Сканування пресету {preset_key}...")
+        self._clear_tree_with_meta(self.tree_presets)
+        self.lbl_preset_summary.config(text="⏳ Виконується сканування обраного пресету...", fg="#1565C0")
+        self.lbl_action_status.config(text=f"⏳ Сканування пресету {preset_key}...", fg="#37474F")
 
         def task():
+            if self.abort_scan:
+                return
             items = []
             summary_text = ""
+            error_msg = None
 
             if preset_key == "thumbnails":
                 summary_text = "Ескізи галереї (.thumbnails)"
-                # Знаходимо всі папки .thumbnails
                 cmd = "find /sdcard/ -maxdepth 4 -type d -name '.thumbnails' -exec du -sk {} + 2>/dev/null"
                 ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=40)
-                if ret == 0 and out:
+                if ret == -1:
+                    error_msg = err
+                elif out:
                     for line in out.strip().split("\n"):
                         p = line.strip().split("\t", 1)
                         if len(p) == 2:
@@ -652,7 +729,8 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                                     "size": sz,
                                     "size_str": format_size(sz),
                                     "type": "Кеш ескізів",
-                                    "path": path
+                                    "path": path,
+                                    "is_dir": True
                                 })
                             except ValueError:
                                 pass
@@ -667,7 +745,9 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                 ]
                 cmd = f"du -sk {' '.join(paths)} 2>/dev/null"
                 ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=30)
-                if ret == 0 and out:
+                if ret == -1:
+                    error_msg = err
+                elif out:
                     for line in out.strip().split("\n"):
                         p = line.strip().split("\t", 1)
                         if len(p) == 2:
@@ -679,7 +759,8 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                                     "size": sz,
                                     "size_str": format_size(sz),
                                     "type": "Telegram медіа",
-                                    "path": path
+                                    "path": path,
+                                    "is_dir": True
                                 })
                             except ValueError:
                                 pass
@@ -692,7 +773,9 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                 ]
                 cmd = f"du -d 1 -k {' '.join(p + '/' for p in media_roots)} 2>/dev/null"
                 ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=30)
-                if out:
+                if ret == -1:
+                    error_msg = err
+                elif out:
                     norm_roots = {r.rstrip("/") for r in media_roots}
                     for line in out.strip().split("\n"):
                         p = line.strip().split("\t", 1)
@@ -711,7 +794,8 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                                     "size": sz,
                                     "size_str": format_size(sz),
                                     "type": "WhatsApp медіа",
-                                    "path": path
+                                    "path": path,
+                                    "is_dir": True
                                 })
                             except ValueError:
                                 pass
@@ -725,7 +809,9 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                 ]
                 cmd = f"find {' '.join(ss_paths)} -type f -exec stat -c '%s %n' {{}} + 2>/dev/null"
                 ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=40)
-                if out:
+                if ret == -1:
+                    error_msg = err
+                elif out:
                     for line in out.strip().split("\n"):
                         p = line.strip().split(" ", 1)
                         if len(p) == 2:
@@ -737,7 +823,8 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                                     "size": sz,
                                     "size_str": format_size(sz),
                                     "type": "Скріншот",
-                                    "path": path
+                                    "path": path,
+                                    "is_dir": False
                                 })
                             except ValueError:
                                 pass
@@ -746,7 +833,9 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                 summary_text = "Завантажені інсталяційні пакети APK"
                 cmd = "find /sdcard/ -type f -iname '*.apk' -exec stat -c '%s %n' {} + 2>/dev/null"
                 ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=40)
-                if ret == 0 and out:
+                if ret == -1:
+                    error_msg = err
+                elif out:
                     for line in out.strip().split("\n"):
                         p = line.strip().split(" ", 1)
                         if len(p) == 2:
@@ -758,30 +847,45 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                                     "size": sz,
                                     "size_str": format_size(sz),
                                     "type": "APK пакет",
-                                    "path": path
+                                    "path": path,
+                                    "is_dir": False
                                 })
                             except ValueError:
                                 pass
 
             elif preset_key == "downloads":
-                summary_text = "Вміст папки Завантаження"
-                cmd = "du -d 1 -k /sdcard/Download/ /sdcard/ADM/ 2>/dev/null"
-                ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=35)
-                if ret == 0 and out:
-                    for line in out.strip().split("\n"):
+                summary_text = "Файли та папки у Завантаженнях"
+                # du -a -d 1 виводить і підпапки (з їхнім повним рекурсивним розміром), і окремі файли у Download/ADM
+                cmd = (
+                    "find /sdcard/Download/ /sdcard/ADM/ -mindepth 1 -maxdepth 1 -type d 2>/dev/null; "
+                    "echo '===DU==='; "
+                    "du -a -d 1 -k /sdcard/Download/ /sdcard/ADM/ 2>/dev/null"
+                )
+                ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=40)
+                if ret == -1:
+                    error_msg = err
+                elif out and "===DU===" in out:
+                    dirs_part, du_part = out.split("===DU===", 1)
+                    known_dirs = {ln.strip().rstrip("/") for ln in dirs_part.splitlines() if ln.strip()}
+                    dl_roots = {"/sdcard/Download", "/sdcard/ADM"}
+                    for line in du_part.strip().split("\n"):
                         p = line.strip().split("\t", 1)
                         if len(p) == 2:
                             try:
                                 sz = int(p[0]) * 1024
                                 path = p[1].strip()
-                                if path.rstrip("/") in ["/sdcard/Download", "/sdcard/ADM"]:
+                                norm_p = path.rstrip("/")
+                                if norm_p in dl_roots:
                                     continue
+                                is_d = norm_p in known_dirs
+                                icon = "📁" if is_d else "📥"
                                 items.append({
-                                    "name": f"📥 {os.path.basename(path)}",
+                                    "name": f"{icon} {os.path.basename(norm_p)}",
                                     "size": sz,
                                     "size_str": format_size(sz),
-                                    "type": "Завантаження",
-                                    "path": path
+                                    "type": "Папка у Download" if is_d else get_file_category(norm_p),
+                                    "path": path,
+                                    "is_dir": is_d
                                 })
                             except ValueError:
                                 pass
@@ -790,7 +894,9 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                 summary_text = "Порожні директорії (поза системою Android)"
                 cmd = "find /sdcard/ -path /sdcard/Android -prune -o -mindepth 1 -type d -empty -print 2>/dev/null"
                 ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=30)
-                if ret == 0 and out:
+                if ret == -1:
+                    error_msg = err
+                elif out:
                     for line in out.strip().split("\n"):
                         path = line.strip()
                         if path and path != "/sdcard/Android":
@@ -799,53 +905,75 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                                 "size": 0,
                                 "size_str": "0 Б (порожня)",
                                 "type": "Порожня папка",
-                                "path": path
+                                "path": path,
+                                "is_dir": True
                             })
 
+            if self.abort_scan:
+                return
             items.sort(key=lambda x: x["size"], reverse=True)
-            self.after(0, lambda: self._apply_preset_items(items, summary_text))
+            self.safe_after(0, lambda: self._apply_preset_items(items, summary_text, error_msg))
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _apply_preset_items(self, items, summary_text):
+    def _apply_preset_items(self, items, summary_text, error_msg=None):
         self.is_scanning = False
-        self.tree_presets.delete(*self.tree_presets.get_children())
+        self._clear_tree_with_meta(self.tree_presets)
+        if error_msg:
+            err_txt = f"⚠️ Помилка сканування ({summary_text}): {error_msg}"
+            self.lbl_preset_summary.config(text=err_txt, fg="#C62828")
+            self.lbl_action_status.config(text=err_txt, fg="#C62828")
+            return
         total_sz = sum(it["size"] for it in items)
         for it in items:
-            self.tree_presets.insert(
+            iid = self.tree_presets.insert(
                 "",
                 "end",
                 values=(it["name"], it["size_str"], it["type"], it["path"])
             )
+            self._item_meta[(str(self.tree_presets), iid)] = {
+                "path": it["path"],
+                "type": it["type"],
+                "is_dir": bool(it.get("is_dir", False)),
+                "size": it["size"]
+            }
         res_info = f"Знайдено: {len(items)} об'єктів ({summary_text}) | Загальний обсяг: {format_size(total_sz)}"
-        self.lbl_preset_summary.config(text=res_info)
-        self.lbl_action_status.config(text=res_info)
+        self.lbl_preset_summary.config(text=res_info, fg="#1565C0")
+        self.lbl_action_status.config(text=res_info, fg="#37474F")
 
     # ---------------- Дії над вибраними об'єктами ----------------
 
     def _get_active_selection_entries(self):
-        """Отримує список словників {path, type} вибраних об'єктів із активної вкладки"""
+        """Отримує список словників {path, type, is_dir, size} вибраних об'єктів із активної вкладки"""
         current_tab_idx = self.notebook.index(self.notebook.select())
         if current_tab_idx == 0:
             tree = self.tree_folders
             path_idx = 3
             type_idx = None
+            default_is_dir = True
         elif current_tab_idx == 1:
             tree = self.tree_heavy
             path_idx = 4
             type_idx = 2
+            default_is_dir = False
         else:
             tree = self.tree_presets
             path_idx = 3
             type_idx = 2
+            default_is_dir = False
 
         selected = tree.selection()
         entries = []
+        t_key = str(tree)
         for s in selected:
+            meta = self._item_meta.get((t_key, s))
+            if meta is not None:
+                entries.append(dict(meta))
+                continue
             val = tree.item(s)["values"]
             if val and len(val) > path_idx:
                 item_type = str(val[type_idx]) if (type_idx is not None and len(val) > type_idx) else ""
-                entries.append({"path": str(val[path_idx]), "type": item_type})
+                entries.append({"path": str(val[path_idx]), "type": item_type, "is_dir": default_is_dir, "size": None})
         return entries, tree
 
     def _get_active_selection(self):
@@ -854,60 +982,71 @@ class SpaceAnalyzerDialog(tk.Toplevel):
         return [e["path"] for e in entries], tree
 
     def action_open_in_manager(self):
-        """Відкриває вибрану папку в активній панелі основного вікна"""
-        paths, _ = self._get_active_selection()
-        if not paths:
+        """Відкриває вибрану папку (або батьківську папку файлу) в активній панелі основного вікна"""
+        entries, _ = self._get_active_selection_entries()
+        if not entries:
             messagebox.showinfo("Вибір", "Виберіть об'єкт для переходу в менеджері.")
             return
 
-        target_path = paths[0]
-        # Якщо це файл, переходимо в його батьківську папку
-        parent_dir = os.path.dirname(target_path) if "." in os.path.basename(target_path) else target_path
+        first = entries[0]
+        target_path = first["path"].rstrip("/") or "/"
+        target_dir = target_path if first.get("is_dir") else (os.path.dirname(target_path) or "/sdcard")
 
         if hasattr(self.app, "navigate_phone_pane"):
-            self.app.navigate_phone_pane(parent_dir)
-            self.lbl_action_status.config(text=f"Відкрито в головному вікні: {parent_dir}")
+            self.app.navigate_phone_pane(target_dir)
+            self.lbl_action_status.config(text=f"Відкрито в головному вікні: {target_dir}", fg="#1B5E20")
         else:
-            messagebox.showinfo("Перехід", f"Шлях для переходу: {parent_dir}")
+            messagebox.showinfo("Перехід", f"Шлях для переходу: {target_dir}")
 
     def action_copy_to_pc(self):
-        """Копіює вибрані файли або папки на ПК у цільову папку активної ПК-панелі"""
-        paths, _ = self._get_active_selection()
-        if not paths:
+        """Копіює вибрані файли або папки на ПК через основний рушій передачі (з обходом кирилиці та прогресом)"""
+        entries, _ = self._get_active_selection_entries()
+        if not entries:
             messagebox.showinfo("Вибір", "Оберіть один або декілька об'єктів для копіювання на ПК.")
             return
 
-        # Визначаємо цільову папку на ПК
+        if getattr(self.app, "is_busy", False):
+            messagebox.showinfo("Зайнято", "У головному вікні вже триває передача файлів. Дочекайтеся її завершення!")
+            return
+
         dst_folder = None
-        for pane in (self.app.left_pane, self.app.right_pane):
-            if pane.mode == "pc":
-                dst_folder = pane.current_path
-                break
+        if self.app and getattr(self.app, "left_pane", None) and getattr(self.app, "right_pane", None):
+            for pane in (self.app.left_pane, self.app.right_pane):
+                if pane and pane.mode == "pc":
+                    dst_folder = pane.current_path
+                    break
 
         if not dst_folder or not os.path.exists(dst_folder):
-            dst_folder = os.path.expanduser("~\\Downloads")
+            dst_folder = os.path.join(os.path.expanduser("~"), "Downloads")
 
         if not messagebox.askyesno(
             "Копіювання на ПК",
-            f"Скопіювати {len(paths)} обраних об'єктів у теку на комп'ютері?\n\nЦільова папка:\n{dst_folder}"
+            f"Скопіювати {len(entries)} обраних об'єктів у теку на комп'ютері?\n\nЦільова папка:\n{dst_folder}"
         ):
             return
 
-        self.lbl_action_status.config(text=f"⏳ Копіювання {len(paths)} об'єктів на ПК...")
+        if self.app and hasattr(self.app, "pull_paths_from_phone"):
+            self.btn_copy_pc.config(state="disabled")
+            self.lbl_action_status.config(text=f"⏳ Копіювання {len(entries)} об'єктів на ПК (див. прогрес у головному вікні)...", fg="#1565C0")
 
-        def task():
-            success = 0
-            for p in paths:
-                ret, _, err = execute_adb_command(["pull", p, dst_folder], self.device_id, timeout=300)
-                if ret == 0:
-                    success += 1
+            def on_done(success, skipped, total, aborted):
+                def _ui():
+                    self.btn_copy_pc.config(state="normal")
+                    if aborted:
+                        self.lbl_action_status.config(text=f"Копіювання зупинено ({success}/{total}).", fg="#E65100")
+                    else:
+                        self.lbl_action_status.config(
+                            text=f"✅ Скопійовано на ПК: {success} з {total} (пропущено дублікатів: {skipped})",
+                            fg="#1B5E20"
+                        )
+                self.safe_after(0, _ui)
 
-            self.after(0, lambda: (
-                self.lbl_action_status.config(text=f"Успішно скопійовано: {success} з {len(paths)} об'єктів на ПК"),
-                messagebox.showinfo("Копіювання завершено", f"Успішно скопійовано {success} з {len(paths)} об'єктів у:\n{dst_folder}")
-            ))
+            started = self.app.pull_paths_from_phone(entries, dst_folder, device_id=self.device_id, on_complete=on_done)
+            if not started:
+                self.btn_copy_pc.config(state="normal")
+            return
 
-        threading.Thread(target=task, daemon=True).start()
+        messagebox.showerror("Помилка", "Головне вікно менеджера недоступне для виконання передачі.")
 
     def action_delete_selected(self):
         """Безпечне видалення вибраних файлів або папок на телефоні"""
@@ -951,7 +1090,10 @@ class SpaceAnalyzerDialog(tk.Toplevel):
 
         def task():
             deleted_count = 0
+            errors = []
             for entry in entries:
+                if self.abort_scan:
+                    break
                 p = entry["path"]
                 safe_p = p.replace("'", "'\\''")
                 if entry["type"] == "Порожня папка":
@@ -959,17 +1101,27 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                     del_cmd = f"rmdir '{safe_p}'"
                 else:
                     del_cmd = f"rm -rf '{safe_p}'"
-                ret, _, err = execute_adb_command(["shell", del_cmd], self.device_id, timeout=30)
+                ret, out, err = execute_adb_command(["shell", del_cmd], self.device_id, timeout=30)
                 if ret == 0:
                     deleted_count += 1
+                else:
+                    reason = (err or out or "Помилка видалення").strip()
+                    errors.append(f"• {os.path.basename(p.rstrip('/'))}: {reason}")
 
-            self.after(0, lambda: self._on_delete_finished(deleted_count, count))
+            self.safe_after(0, lambda: self._on_delete_finished(deleted_count, count, errors))
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _on_delete_finished(self, deleted, total):
-        self.lbl_action_status.config(text=f"Видалено {deleted} з {total} об'єктів.")
-        messagebox.showinfo("Видалення завершено", f"Успішно видалено {deleted} з {total} об'єктів.")
+    def _on_delete_finished(self, deleted, total, errors=None):
+        self.lbl_action_status.config(text=f"Видалено {deleted} з {total} об'єктів.", fg="#37474F")
+        if errors:
+            preview = "\n".join(errors[:5]) + ("\n..." if len(errors) > 5 else "")
+            messagebox.showwarning(
+                "Видалення завершено з помилками",
+                f"Видалено {deleted} з {total} об'єктів.\n\nНе вдалося видалити ({len(errors)}):\n{preview}"
+            )
+        else:
+            messagebox.showinfo("Видалення завершено", f"Успішно видалено {deleted} з {total} об'єктів.")
         # Оновлюємо поточну вкладку та загальне сховище
         self.refresh_storage_overview()
         current_tab_idx = self.notebook.index(self.notebook.select())

@@ -123,8 +123,38 @@ class WiFiManagerDialog(tk.Toplevel):
 
         self.history = load_wifi_history()
         self.last_detected_ip = ""
+        self._closed = False
 
         self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def safe_after(self, delay, callback, *args):
+        """Безпечний виклик after із фонового потоку із захистом від TclError після закриття діалогу"""
+        if self._closed:
+            return
+
+        def _wrapped():
+            if self._closed:
+                return
+            try:
+                if not self.winfo_exists():
+                    return
+                callback(*args)
+            except tk.TclError:
+                pass
+
+        try:
+            if self.winfo_exists():
+                self.after(delay, _wrapped)
+        except Exception:
+            pass
+
+    def on_close(self):
+        self._closed = True
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
     def _build_ui(self):
         # Шапка діалогу
@@ -181,7 +211,7 @@ class WiFiManagerDialog(tk.Toplevel):
             text="Закрити",
             font=("Arial", 9),
             width=10,
-            command=self.destroy
+            command=self.on_close
         ).pack(side="right")
 
     # --- Вкладка 1: Швидке перемикання з USB на Wi-Fi ---
@@ -410,7 +440,7 @@ class WiFiManagerDialog(tk.Toplevel):
         def task():
             ret, out, err = execute_adb_command(["tcpip", "5555"], curr_id)
             if ret != 0:
-                self.after(0, lambda: (
+                self.safe_after(0, lambda: (
                     self.btn_step1.config(state="normal"),
                     self.set_status(f"Помилка adb tcpip: {err or out}", is_error=True),
                     messagebox.showerror("Помилка", f"Не вдалося перевести телефон у режим tcpip:\n{err or out}")
@@ -442,7 +472,7 @@ class WiFiManagerDialog(tk.Toplevel):
                         "Подивіться IP-адресу у властивостях Wi-Fi на телефоні та введіть її у поле."
                     )
 
-            self.after(0, finish)
+            self.safe_after(0, finish)
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -480,9 +510,9 @@ class WiFiManagerDialog(tk.Toplevel):
                         save_wifi_ip(save_ip_val)
                     self.set_status(f"✅ Успішно підключено до {target}!", is_success=True)
                     messagebox.showinfo("Успіх", f"Смартфон успішно підключено по Wi-Fi:\n{target}")
-                    # Оновлюємо стан пристроїв у головному вікні
-                    self.app.manual_device_check()
-                    self.destroy()
+                    if self.app:
+                        self.app.manual_device_check()
+                    self.on_close()
                 else:
                     err_msg = output or "Не вдалося з'єднатися з пристроєм"
                     self.set_status(f"❌ Помилка підключення: {err_msg}", is_error=True)
@@ -494,7 +524,7 @@ class WiFiManagerDialog(tk.Toplevel):
                         f"2. Якщо це перше підключення — спочатку виконайте крок 1 (adb tcpip 5555) з підключеним кабелем."
                     )
 
-            self.after(0, finish)
+            self.safe_after(0, finish)
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -502,10 +532,10 @@ class WiFiManagerDialog(tk.Toplevel):
         """Відключення всіх бездротових ADB з'єднань"""
         def task():
             ret, out, err = execute_adb_command(["disconnect"])
-            self.after(0, lambda: (
+            self.safe_after(0, lambda: (
                 self.set_status("🔌 Всі Wi-Fi з'єднання відключено."),
                 messagebox.showinfo("Відключено", f"Результат:\n{out or err or 'Відключено'}"),
-                self.app.manual_device_check()
+                self.app.manual_device_check() if self.app else None
             ))
         threading.Thread(target=task, daemon=True).start()
 
@@ -527,14 +557,14 @@ class WiFiManagerDialog(tk.Toplevel):
 
             def finish():
                 self.btn_pair.config(state="normal")
-                if ret == 0 and ("successfully paired" in output.lower() or "paired" in output.lower()):
-                    self.set_status(f"✅ Сполучення успішне! Тепер натисніть крок 2 (Підключитися).", is_success=True)
-                    messagebox.showinfo("Успіх", f"Пристрій успішно сполучено!\n\nТепер введіть основний порт та натисніть «Підключитися».")
+                if ret == 0 and "paired" in output.lower():
+                    self.set_status("✅ Сполучення успішне! Тепер натисніть крок 2 (Підключитися).", is_success=True)
+                    messagebox.showinfo("Успіх", "Пристрій успішно сполучено!\n\nТепер введіть основний порт та натисніть «Підключитися».")
                 else:
                     self.set_status(f"❌ Помилка сполучення: {output}", is_error=True)
                     messagebox.showerror("Помилка сполучення", f"Не вдалося виконати сполучення:\n{output}")
 
-            self.after(0, finish)
+            self.safe_after(0, finish)
 
         threading.Thread(target=task, daemon=True).start()
 
