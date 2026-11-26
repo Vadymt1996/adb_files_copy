@@ -1,75 +1,19 @@
 import os
-import re
-import subprocess
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-# Допоміжні функції форматування розміру
+from adb_client import (
+    adb_quote,
+    execute_adb_command,
+    format_size as _shared_format_size,
+    get_file_category,
+    make_ascii_bar,
+)
+
+
 def format_size(size_bytes):
-    if size_bytes is None or size_bytes < 0:
-        return "0 Б"
-    for unit in ["Б", "КБ", "МБ", "ГБ", "ТБ"]:
-        if size_bytes < 1024.0:
-            return f"{size_bytes:.1f} {unit}" if unit != "Б" else f"{int(size_bytes)} Б"
-        size_bytes /= 1024.0
-    return f"{size_bytes:.1f} ПБ"
-
-
-def make_ascii_bar(pct, length=14):
-    """Створює компактну візуальну діаграму-бар за допомогою блокових символів Unicode"""
-    pct = max(0.0, min(100.0, pct))
-    filled = int(round((pct / 100.0) * length))
-    filled = max(0, min(length, filled))
-    bar = "█" * filled + "░" * (length - filled)
-    return f"[{bar}] {pct:5.1f}%"
-
-
-def execute_adb_command(cmd_args, device_id=None, timeout=30):
-    """Виконання ADB команд без миготіння чорних вікон консолі на Windows"""
-    startupinfo = None
-    if os.name == 'nt':
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-
-    full_cmd = ["adb"]
-    if device_id:
-        full_cmd.extend(["-s", device_id])
-    full_cmd.extend(cmd_args)
-
-    try:
-        res = subprocess.run(
-            full_cmd,
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            startupinfo=startupinfo,
-            timeout=timeout
-        )
-        return res.returncode, res.stdout.strip(), res.stderr.strip()
-    except subprocess.TimeoutExpired:
-        return -1, "", "Timeout"
-    except Exception as e:
-        return -1, "", str(e)
-
-
-# Визначення категорії файлу за розширенням
-EXT_CATEGORIES = {
-    "Відео": {".mp4", ".mkv", ".avi", ".mov", ".ts", ".webm", ".flv", ".3gp", ".m4v", ".wmv"},
-    "Аудіо": {".mp3", ".flac", ".ape", ".wav", ".m4a", ".aac", ".ogg", ".wv", ".wma", ".opus"},
-    "Фото": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".raw", ".dng", ".bmp", ".tiff"},
-    "Архіви": {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz"},
-    "APK/Додатки": {".apk", ".obb", ".xapk", ".apks"},
-    "Документи": {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf"}
-}
-
-def get_file_category(filename):
-    _, ext = os.path.splitext(filename.lower())
-    for cat, exts in EXT_CATEGORIES.items():
-        if ext in exts:
-            return cat
-    return "Інше"
+    return _shared_format_size(size_bytes, none_str="0 Б")
 
 
 class SpaceAnalyzerDialog(tk.Toplevel):

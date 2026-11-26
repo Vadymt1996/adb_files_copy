@@ -1,10 +1,11 @@
 import json
 import os
 import re
-import subprocess
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
+
+from adb_client import execute_adb_command
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wifi_history.json")
 
@@ -36,37 +37,6 @@ def save_wifi_ip(ip):
             json.dump({"history": history}, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
-
-
-def execute_adb_command(cmd_args, device_id=None):
-    """Універсальне виконання команди ADB з приховуванням вікна консолі"""
-    startupinfo = None
-    if os.name == 'nt':
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-
-    full_cmd = ["adb"]
-    if device_id:
-        full_cmd.extend(["-s", device_id])
-    full_cmd.extend(cmd_args)
-
-    try:
-        res = subprocess.run(
-            full_cmd,
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            startupinfo=startupinfo,
-            timeout=15
-        )
-        return res.returncode, res.stdout.strip(), res.stderr.strip()
-    except subprocess.TimeoutExpired:
-        return -1, "", "Час очікування відповіді ADB вичерпано (Timeout)"
-    except FileNotFoundError:
-        return -1, "", "ADB не знайдено в системі PATH"
-    except Exception as e:
-        return -1, "", str(e)
 
 
 def get_phone_wifi_ip(device_id):

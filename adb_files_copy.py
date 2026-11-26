@@ -6,12 +6,26 @@ import subprocess
 import threading
 import time
 import tkinter as tk
-from collections import deque
 from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from wifi_manager import WiFiManagerDialog
+from adb_client import (
+    FILE_CATEGORIES,
+    adb_quote,
+    format_size,
+    get_file_icon,
+    get_phone_path_size,
+    parse_ls_la,
+    run_adb,
+)
 from space_analyzer import SpaceAnalyzerDialog
+from transfer import (
+    DummyLocalPane,
+    TransferEngine,
+    get_local_path_size,
+    is_subpath_conflict,
+)
+from wifi_manager import WiFiManagerDialog
 
 # Win32 Drag & Drop API константи та функції (тільки для Windows, 32/64-bit сумісні)
 WM_DROPFILES = 0x0233
@@ -59,153 +73,11 @@ else:
 _UNSET = object()
 
 
-class DummyLocalPane:
-    """Тимчасовий об'єкт джерела для файлів, перетягнутих із зовнішнього Провідника Windows"""
-
-    def __init__(self, current_path, mode="pc"):
-        self.mode = mode
-        self.current_path = current_path
-        self.files_cache = []
-        self.files_by_name = {}
-
-    def refresh(self):
-        pass
-
-# Регулярний вираз для парсингу стандартного виводу adb shell ls -la
-LS_REGEX = re.compile(
-    r'^([bcdlps-])([rwxstST-]{9}\+?)\s+'          # 1: тип, 2: права
-    r'(?:\d+\s+)?'                                # необов'язкова к-ть посилань
-    r'(\S+)\s+'                                   # 3: власник
-    r'(\S+)\s+'                                   # 4: група
-    r'(\d+)\s+'                                   # 5: розмір у байтах
-    r'([A-Za-z]{3}\s+\d+|\d{4}-\d{2}-\d{2})\s+'  # 6: дата ч.1
-    r'(\d{2}:\d{2}|\d{4})\s+'                     # 7: час або рік
-    r'(.+)$'                                      # 8: назва
-)
-
-# Категорії файлів для швидкої фільтрації
-FILE_CATEGORIES = {
-    "🌐 Всі типи": None,
-    "🖼️ Зображення": ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.heic', '.raw', '.dng', '.svg', '.tiff'],
-    "🎬 Відео": ['.mp4', '.mkv', '.avi', '.mov', '.3gp', '.webm', '.wmv', '.flv', '.ts', '.m4v'],
-    "🎵 Музика / Аудіо": ['.mp3', '.m4a', '.wav', '.flac', '.ape', '.wv', '.ogg', '.aac', '.wma', '.opus', '.mid'],
-    "📄 Документи": ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.csv', '.log', '.md', '.rtf', '.html', '.htm', '.xml', '.json'],
-    "📦 Архіви": ['.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.tgz'],
-    "📱 Додатки (APK)": ['.apk', '.obb', '.xapk', '.apks']
-}
-
-
-def format_size(bytes_val):
-    """Форматування розміру у читабельний вигляд (Б, КБ, МБ, ГБ)"""
-    if bytes_val is None:
-        return ""
-    if bytes_val < 1024:
-        return f"{bytes_val} Б"
-    elif bytes_val < 1024 * 1024:
-        return f"{bytes_val / 1024:.1f} КБ"
-    elif bytes_val < 1024 * 1024 * 1024:
-        return f"{bytes_val / (1024 * 1024):.1f} МБ"
-    else:
-        return f"{bytes_val / (1024 * 1024 * 1024):.2f} ГБ"
-
-
-def get_file_icon(name, is_dir, is_link=False):
-    """Повертає відповідну піктограму за типом або розширенням"""
-    if is_dir:
-        return "📁 "
-    if is_link:
-        return "🔗 "
-
-    ext = os.path.splitext(name)[1].lower()
-    if ext in FILE_CATEGORIES["🖼️ Зображення"]:
-        return "🖼️ "
-    elif ext in FILE_CATEGORIES["🎬 Відео"]:
-        return "🎬 "
-    elif ext in FILE_CATEGORIES["🎵 Музика / Аудіо"]:
-        return "🎵 "
-    elif ext in FILE_CATEGORIES["📦 Архіви"]:
-        return "📦 "
-    elif ext in FILE_CATEGORIES["📱 Додатки (APK)"]:
-        return "📱 "
-    elif ext in FILE_CATEGORIES["📄 Документи"]:
-        return "📄 "
-    return "📎 "
-
-
 def get_windows_drives():
     """Повертає список доступних локальних дисків на Windows"""
     if os.name != 'nt':
         return ["/"]
     return [f"{letter}:\\" for letter in string.ascii_uppercase if os.path.exists(f"{letter}:\\")]
-
-
-def format_eta(seconds):
-    """Форматує залишок часу у вигляді ММ:СС або Г:ММ:СС"""
-    if seconds is None or seconds < 0:
-        return "--:--"
-    seconds = int(round(seconds))
-    h, rem = divmod(seconds, 3600)
-    m, s = divmod(rem, 60)
-    if h > 0:
-        return f"{h}:{m:02d}:{s:02d}"
-    return f"{m:02d}:{s:02d}"
-
-
-def get_local_path_size(path):
-    """Повертає розмір локального файлу або сумарний розмір усіх файлів у папці"""
-    if not os.path.exists(path):
-        return 0
-    if os.path.isfile(path) or os.path.islink(path):
-        try:
-            return os.path.getsize(path)
-        except OSError:
-            return 0
-    total = 0
-    try:
-        for root_d, _, files in os.walk(path):
-            for fn in files:
-                try:
-                    total += os.path.getsize(os.path.join(root_d, fn))
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    return total
-
-
-class SpeedTracker:
-    """Розраховує згладжену швидкість передачі (байт/с) та орієнтовний час до кінця (ETA)."""
-
-    def __init__(self, total_bytes, window_sec=3.0):
-        self.total_bytes = max(0, total_bytes)
-        self.start_time = time.monotonic()
-        self.window_sec = window_sec
-        self.samples = deque([(self.start_time, 0)])
-
-    def update(self, bytes_done):
-        now = time.monotonic()
-        self.samples.append((now, bytes_done))
-        while len(self.samples) > 2 and (now - self.samples[0][0]) > self.window_sec:
-            self.samples.popleft()
-
-        dt = now - self.samples[0][0]
-        db = bytes_done - self.samples[0][1]
-
-        speed_bps = 0.0
-        if dt >= 0.25 and db > 0:
-            speed_bps = db / dt
-        else:
-            total_dt = now - self.start_time
-            if total_dt >= 0.25 and bytes_done > 0:
-                speed_bps = bytes_done / total_dt
-
-        eta_sec = None
-        if speed_bps > 0 and self.total_bytes > bytes_done:
-            eta_sec = (self.total_bytes - bytes_done) / speed_bps
-        elif self.total_bytes > 0 and bytes_done >= self.total_bytes:
-            eta_sec = 0
-
-        return speed_bps, eta_sec
 
 
 class FilePane:
@@ -604,9 +476,9 @@ class FilePane:
         self._apply_directory(path, entries, req_id)
 
     def _fetch_phone_directory(self, path, req_id=None, device_id=None):
-        safe_path = path.replace("'", "'\\''")
+        quoted_path = adb_quote(path)
         ret, stdout, stderr = self.app.execute_adb(
-            ["shell", f"cd '{safe_path}' && ls -la"],
+            ["shell", f"cd {quoted_path} && ls -la"],
             device_id=device_id,
             timeout=20
         )
@@ -624,61 +496,7 @@ class FilePane:
             ))
             return
 
-        entries = []
-        for line in stdout.splitlines():
-            line_str = line.strip()
-            if not line_str or line_str.startswith("total ") or "??" in line_str:
-                continue
-
-            match = LS_REGEX.match(line_str)
-            if match:
-                ftype = match.group(1)
-                size = int(match.group(5))
-                date_str = f"{match.group(6)} {match.group(7)}"
-                full_name = match.group(8)
-
-                is_dir = (ftype == 'd')
-                is_link = (ftype == 'l')
-                name = full_name
-                link_target = ""
-
-                if is_link and " -> " in full_name:
-                    name, link_target = full_name.split(" -> ", 1)
-
-                name = os.path.basename(name.strip().rstrip("/"))
-                if not name or name in [".", ".."]:
-                    continue
-
-                entries.append({
-                    "name": name,
-                    "is_dir": is_dir,
-                    "is_link": is_link,
-                    "link_target": link_target.strip(),
-                    "size": size if not is_dir else None,
-                    "date": date_str,
-                    "raw_type": ftype
-                })
-            else:
-                parts = line_str.split()
-                if len(parts) >= 8:
-                    ftype = parts[0][0] if parts[0] else '-'
-                    is_dir = (ftype == 'd')
-                    is_link = (ftype == 'l')
-                    name = " ".join(parts[7:])
-                    if is_link and " -> " in name:
-                        name, _ = name.split(" -> ", 1)
-                    name = os.path.basename(name.strip().rstrip("/"))
-                    if name and name not in [".", ".."]:
-                        entries.append({
-                            "name": name,
-                            "is_dir": is_dir,
-                            "is_link": is_link,
-                            "link_target": "",
-                            "size": None,
-                            "date": f"{parts[5]} {parts[6]}",
-                            "raw_type": ftype
-                        })
-
+        entries = parse_ls_la(stdout)
         self.app.safe_after(0, lambda: self._apply_directory(path, entries, req_id))
 
     def _apply_directory(self, path, entries, req_id=None):
@@ -1166,8 +984,7 @@ class ADBFileBrowserApp:
         self.running = True
         self.current_device_id = None
         self.device_model = ""
-        self.transfer_process = None
-        self.abort_transfer = False
+        self.transfer_engine = TransferEngine()
         self.is_busy = False
         self.is_ejected = False
 
@@ -1401,38 +1218,8 @@ class ADBFileBrowserApp:
     # --- ADB інфраструктура та моніторинг ---
 
     def execute_adb(self, args, device_id=_UNSET, timeout=20):
-        startupinfo = None
-        if os.name == 'nt':
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-
-        global_cmds = {"devices", "connect", "disconnect", "pair", "start-server", "kill-server", "version"}
         resolved_dev = self.current_device_id if device_id is _UNSET else device_id
-
-        full_cmd = ["adb"]
-        if args and args[0] not in global_cmds:
-            if not resolved_dev:
-                return -1, "", "Смартфон від'єднано"
-            full_cmd.extend(["-s", resolved_dev])
-        full_cmd.extend(args)
-
-        try:
-            res = subprocess.run(
-                full_cmd,
-                capture_output=True,
-                text=True,
-                encoding='utf-8',
-                errors='replace',
-                startupinfo=startupinfo,
-                timeout=timeout
-            )
-            return res.returncode, res.stdout, res.stderr
-        except subprocess.TimeoutExpired:
-            return -1, "", "Час очікування відповіді ADB вичерпано (Timeout)"
-        except FileNotFoundError:
-            return -1, "", "ADB не знайдено в системі PATH"
-        except Exception as e:
-            return -1, "", str(e)
+        return run_adb(args, device_id=resolved_dev, timeout=timeout, strip_output=False)
 
     def manual_device_check(self):
         self.is_ejected = False
@@ -1657,12 +1444,7 @@ class ADBFileBrowserApp:
         self.btn_abort.config(state="normal" if busy else "disabled")
 
     def abort_transfer_action(self):
-        self.abort_transfer = True
-        if self.transfer_process and self.transfer_process.poll() is None:
-            try:
-                self.transfer_process.terminate()
-            except Exception:
-                pass
+        self.transfer_engine.request_abort()
         self.progress_status_label.config(text="Зупинка операції користувачем...")
 
     # --- Копіювання (F5) та Переміщення (F6) між панелями ---
@@ -1719,7 +1501,7 @@ class ADBFileBrowserApp:
         skip_dupes = self.skip_duplicates_var.get()
 
         self._set_busy(True)
-        self.abort_transfer = False
+        self.transfer_engine.reset()
 
         threading.Thread(
             target=self._transfer_worker,
@@ -1763,7 +1545,7 @@ class ADBFileBrowserApp:
         skip_dupes = self.skip_duplicates_var.get()
 
         self._set_busy(True)
-        self.abort_transfer = False
+        self.transfer_engine.reset()
 
         threading.Thread(
             target=self._transfer_worker,
@@ -1894,7 +1676,7 @@ class ADBFileBrowserApp:
                 if src_parent_norm == target_norm:
                     skipped_same_dir += 1
                     continue
-                if is_dir and self._is_subpath_conflict("pc", clean_p, target_dir):
+                if is_dir and is_subpath_conflict("pc", clean_p, target_dir):
                     messagebox.showwarning(
                         "Неприпустима операція",
                         f"Неможливо скопіювати папку саму в себе або її підпапку:\n{clean_p}"
@@ -1931,7 +1713,7 @@ class ADBFileBrowserApp:
         dummy_src_pane = DummyLocalPane(os.path.dirname(dropped_paths[0]))
 
         self._set_busy(True)
-        self.abort_transfer = False
+        self.transfer_engine.reset()
         skip_dupes = self.skip_duplicates_var.get()
 
         threading.Thread(
@@ -1961,23 +1743,22 @@ class ADBFileBrowserApp:
             dst_pane = DummyLocalPane(dst_folder, mode="pc")
 
         self._set_busy(True)
-        self.abort_transfer = False
+        self.transfer_engine.reset()
         skip_dupes = self.skip_duplicates_var.get()
 
         def prepare_and_run():
             items = []
             for entry in entries:
-                if self.abort_transfer:
+                if self.transfer_engine.abort_transfer:
                     break
                 r_path = entry["path"].rstrip("/") or "/"
                 is_dir = entry.get("is_dir")
                 if is_dir is None:
-                    safe_r = r_path.replace("'", "'\\''")
-                    rc_d, out_d, _ = self.execute_adb(["shell", f"test -d '{safe_r}' && echo DIR"], device_id=dev_id, timeout=10)
+                    rc_d, out_d, _ = self.execute_adb(["shell", f"test -d {adb_quote(r_path)} && echo DIR"], device_id=dev_id, timeout=10)
                     is_dir = (rc_d == 0 and "DIR" in out_d)
                 sz = entry.get("size")
                 if not is_dir and sz is None:
-                    sz = self._get_phone_path_size(r_path, False, device_id=dev_id)
+                    sz = get_phone_path_size(r_path, False, device_id=dev_id)
                 items.append({
                     "name": os.path.basename(r_path),
                     "is_dir": bool(is_dir),
@@ -1995,372 +1776,6 @@ class ADBFileBrowserApp:
         threading.Thread(target=prepare_and_run, daemon=True).start()
         return True
 
-    def _verify_phone_item(self, remote_path, is_dir, expected_size, device_id=_UNSET):
-        """Перевірка наявності та розміру файлу/папки на телефоні після adb push"""
-        safe_remote = remote_path.replace("'", "'\\''")
-        if is_dir:
-            ret, out, _ = self.execute_adb(["shell", f"test -d '{safe_remote}' && echo OK"], device_id=device_id)
-            return ret == 0 and "OK" in out
-        ret, out, _ = self.execute_adb(["shell", f"ls -l '{safe_remote}'"], device_id=device_id)
-        if ret != 0:
-            return False
-        for line in out.splitlines():
-            m = LS_REGEX.match(line.strip())
-            if m:
-                remote_size = int(m.group(5))
-                return expected_size is None or expected_size == 0 or remote_size == expected_size
-        return False
-
-    def _get_phone_path_size(self, remote_path, is_dir, device_id=_UNSET):
-        """Отримує розмір файлу або папки на телефоні через ADB"""
-        safe_remote = remote_path.replace("'", "'\\''")
-        if is_dir:
-            ret, out, _ = self.execute_adb(["shell", f"du -s -k '{safe_remote}'"], device_id=device_id, timeout=30)
-            if ret == 0 and out.strip():
-                first_tok = out.strip().split()[0]
-                if first_tok.isdigit():
-                    return int(first_tok) * 1024
-            return 0
-
-        ret, out, _ = self.execute_adb(
-            ["shell", f"stat -c %s '{safe_remote}' 2>/dev/null || ls -l '{safe_remote}'"],
-            device_id=device_id,
-            timeout=10
-        )
-        if ret == 0 and out.strip():
-            first_line = out.strip().splitlines()[0].strip()
-            if first_line.isdigit():
-                return int(first_line)
-            m = LS_REGEX.match(first_line)
-            if m:
-                return int(m.group(5))
-        return 0
-
-    def _is_subpath_conflict(self, mode, src_path, dst_dir):
-        """Перевіряє, чи не намагається користувач скопіювати/перемістити папку саму в себе"""
-        if mode == "phone":
-            s_norm = src_path.rstrip("/") or "/"
-            d_norm = dst_dir.rstrip("/") or "/"
-            return d_norm == s_norm or d_norm.startswith(s_norm + "/")
-        s_abs = os.path.normcase(os.path.abspath(src_path))
-        d_abs = os.path.normcase(os.path.abspath(dst_dir))
-        return d_abs == s_abs or d_abs.startswith(s_abs + os.sep)
-
-    def _collect_pc_folder_tree(self, local_dir):
-        """Повертає (rel_dirs, rel_files) з відносними POSIX-шляхами для локальної папки"""
-        rel_dirs = [""]
-        rel_files = []
-        for root_d, dirs, files in os.walk(local_dir):
-            rel_root = os.path.relpath(root_d, local_dir)
-            posix_root = "" if rel_root == "." else rel_root.replace("\\", "/")
-            if posix_root and posix_root not in rel_dirs:
-                rel_dirs.append(posix_root)
-            for d in dirs:
-                sub_rel = f"{posix_root}/{d}" if posix_root else d
-                if sub_rel not in rel_dirs:
-                    rel_dirs.append(sub_rel)
-            for fn in files:
-                full_f = os.path.join(root_d, fn)
-                rel_f = f"{posix_root}/{fn}" if posix_root else fn
-                try:
-                    f_size = os.path.getsize(full_f)
-                except OSError:
-                    f_size = 0
-                rel_files.append((rel_f, f_size))
-        return rel_dirs, rel_files
-
-    def _collect_phone_folder_tree(self, remote_dir, device_id=_UNSET):
-        """Повертає (rel_dirs, rel_files) з відносними POSIX-шляхами для папки на телефоні"""
-        base = remote_dir.rstrip("/")
-        prefix = f"{base}/"
-        safe_base = base.replace("'", "'\\''")
-
-        ret, out, _ = self.execute_adb(
-            ["shell", f"find '{safe_base}/' -exec stat -c '%F|%s|%n' {{}} +"],
-            device_id=device_id,
-            timeout=60
-        )
-        rel_dirs = [""]
-        rel_files = []
-
-        if ret == 0 and out.strip():
-            seen_dirs = {""}
-            for line in out.splitlines():
-                line = line.rstrip("\r")
-                parts = line.split("|", 2)
-                if len(parts) != 3:
-                    continue
-                ftype, size_str, full_path = parts
-                if full_path == base or full_path == prefix:
-                    rel_path = ""
-                elif full_path.startswith(prefix):
-                    rel_path = full_path[len(prefix):].rstrip("/")
-                else:
-                    continue
-                if "directory" in ftype:
-                    if rel_path and rel_path not in seen_dirs:
-                        seen_dirs.add(rel_path)
-                        rel_dirs.append(rel_path)
-                elif "regular" in ftype:
-                    rel_files.append((rel_path, int(size_str) if size_str.isdigit() else 0))
-            return rel_dirs, rel_files
-
-        # Резервний парсер через ls -laR, якщо stat недоступний
-        ret2, out2, _ = self.execute_adb(["shell", f"ls -laR '{safe_base}/'"], device_id=device_id, timeout=60)
-        if ret2 != 0 and not out2.strip():
-            return rel_dirs, rel_files
-
-        seen_dirs = {""}
-        cur_rel_dir = ""
-        for raw_line in out2.splitlines():
-            line = raw_line.rstrip("\r")
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.endswith(":") and (stripped.startswith(base) or stripped.startswith("./")):
-                header_path = stripped[:-1].rstrip("/")
-                if header_path == base or header_path == prefix.rstrip("/"):
-                    cur_rel_dir = ""
-                elif header_path.startswith(prefix):
-                    cur_rel_dir = header_path[len(prefix):].rstrip("/")
-                if cur_rel_dir and cur_rel_dir not in seen_dirs:
-                    seen_dirs.add(cur_rel_dir)
-                    rel_dirs.append(cur_rel_dir)
-                continue
-            if stripped.startswith("total "):
-                continue
-            m = LS_REGEX.match(stripped)
-            if not m:
-                continue
-            ftype_char = m.group(1)
-            fsize = int(m.group(5))
-            fname = m.group(8)
-            if fname in (".", ".."):
-                continue
-            if ftype_char == "l" and " -> " in fname:
-                fname = fname.split(" -> ", 1)[0]
-            rel_item = f"{cur_rel_dir}/{fname}" if cur_rel_dir else fname
-            if ftype_char == "d":
-                if rel_item not in seen_dirs:
-                    seen_dirs.add(rel_item)
-                    rel_dirs.append(rel_item)
-            elif ftype_char == "-":
-                rel_files.append((rel_item, fsize))
-
-        return rel_dirs, rel_files
-
-    def _ensure_phone_dirs(self, remote_dirs, device_id=_UNSET):
-        """Створює список папок на телефоні пакетами через mkdir -p"""
-        unique_dirs = []
-        seen = set()
-        for d in remote_dirs:
-            norm_d = d.rstrip("/") or "/"
-            if norm_d not in seen:
-                seen.add(norm_d)
-                unique_dirs.append(norm_d)
-
-        chunk = []
-        chunk_len = 0
-        for d in unique_dirs:
-            quoted = "'" + d.replace("'", "'\\''") + "'"
-            if chunk and chunk_len + len(quoted) + 1 > 5000:
-                ret, out, err = self.execute_adb(["shell", "mkdir -p " + " ".join(chunk)], device_id=device_id, timeout=30)
-                if ret != 0:
-                    raise RuntimeError(err.strip() or out.strip() or "Не вдалося створити папки на телефоні")
-                chunk = []
-                chunk_len = 0
-            chunk.append(quoted)
-            chunk_len += len(quoted) + 1
-
-        if chunk:
-            ret, out, err = self.execute_adb(["shell", "mkdir -p " + " ".join(chunk)], device_id=device_id, timeout=30)
-            if ret != 0:
-                raise RuntimeError(err.strip() or out.strip() or "Не вдалося створити папки на телефоні")
-
-    def _run_adb_popen_with_progress(self, cmd, poll_size_fn, progress_cb, poll_interval=0.12, cwd=None, startupinfo=None):
-        """Запускає ADB-команду з безпечним UTF-8 читанням потоків та відстеженням прогресу"""
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=cwd,
-            startupinfo=startupinfo,
-            text=True,
-            encoding='utf-8',
-            errors='replace'
-        )
-        self.transfer_process = proc
-        out_parts = []
-        err_parts = []
-
-        def drain(stream, buf):
-            try:
-                buf.append(stream.read())
-            except Exception:
-                pass
-
-        t_out = threading.Thread(target=drain, args=(proc.stdout, out_parts), daemon=True)
-        t_err = threading.Thread(target=drain, args=(proc.stderr, err_parts), daemon=True)
-        t_out.start()
-        t_err.start()
-
-        try:
-            while proc.poll() is None:
-                if self.abort_transfer:
-                    proc.terminate()
-                    break
-                if poll_size_fn is not None:
-                    progress_cb(poll_size_fn())
-                time.sleep(poll_interval)
-            proc.wait()
-            t_out.join(timeout=2.0)
-            t_err.join(timeout=2.0)
-            return proc.returncode, "".join(out_parts), "".join(err_parts)
-        finally:
-            self.transfer_process = None
-
-    def _pull_phone_file(self, remote_file, local_file, progress_cb, startupinfo, device_id=_UNSET):
-        """Завантажує один файл з телефону через тимчасове ASCII-ім'я у цільовій папці (обхід багу кирилиці в adb.exe)"""
-        resolved_dev = self.current_device_id if device_id is _UNSET else device_id
-        if not resolved_dev:
-            return False, "Смартфон від'єднано"
-
-        parent_dir = os.path.dirname(os.path.abspath(local_file))
-        os.makedirs(parent_dir, exist_ok=True)
-        tmp_name = f".__adb_pull_{os.getpid()}_{int(time.monotonic() * 1000000) % 100000000}.part"
-        tmp_full = os.path.join(parent_dir, tmp_name)
-
-        max_seen = 0
-
-        def poll_tmp():
-            nonlocal max_seen
-            try:
-                sz = os.path.getsize(tmp_full) if os.path.exists(tmp_full) else 0
-            except OSError:
-                sz = 0
-            if sz > max_seen:
-                max_seen = sz
-            return max_seen
-
-        cmd = ["adb", "-s", resolved_dev, "pull", remote_file, tmp_name]
-        try:
-            rc, out, err = self._run_adb_popen_with_progress(
-                cmd, poll_tmp, progress_cb, poll_interval=0.12, cwd=parent_dir, startupinfo=startupinfo
-            )
-            if self.abort_transfer:
-                raise InterruptedError("Операцію скасовано")
-            if rc == 0 and os.path.exists(tmp_full):
-                os.replace(tmp_full, local_file)
-                return True, ""
-            return False, err.strip() or out.strip() or "Помилка adb pull"
-        finally:
-            if os.path.exists(tmp_full):
-                try:
-                    os.remove(tmp_full)
-                except OSError:
-                    pass
-
-    def _push_pc_file(self, local_file, remote_file, progress_cb, startupinfo, device_id=_UNSET, expected_size=0):
-        """Надсилає один файл із ПК на телефон точним шляхом призначення (без спаму stat для малих файлів)"""
-        resolved_dev = self.current_device_id if device_id is _UNSET else device_id
-        if not resolved_dev:
-            return False, "Смартфон від'єднано"
-
-        max_seen = 0
-        # Опитуємо віддалений розмір через stat лише для великих файлів (>= 4 МБ), щоб не навантажувати Wi-Fi/ADB
-        use_remote_poll = (expected_size >= 4 * 1024 * 1024)
-        poll_interval = (1.0 if ":" in resolved_dev else 0.6) if use_remote_poll else 0.12
-
-        def poll_remote():
-            nonlocal max_seen
-            polled = self._get_phone_path_size(remote_file, is_dir=False, device_id=resolved_dev)
-            if polled > max_seen:
-                max_seen = polled
-            return max_seen
-
-        cmd = ["adb", "-s", resolved_dev, "push", local_file, remote_file]
-        rc, out, err = self._run_adb_popen_with_progress(
-            cmd,
-            poll_remote if use_remote_poll else None,
-            progress_cb,
-            poll_interval=poll_interval,
-            startupinfo=startupinfo
-        )
-        if self.abort_transfer:
-            raise InterruptedError("Операцію скасовано")
-        if rc == 0:
-            return True, ""
-        return False, err.strip() or out.strip() or "Помилка adb push"
-
-    def _push_pc_files_batch(self, local_files, remote_dir, startupinfo, device_id=_UNSET):
-        """Пакетне надсилання групи невеликих файлів у одну папку на телефоні за один виклик adb push"""
-        resolved_dev = self.current_device_id if device_id is _UNSET else device_id
-        if not resolved_dev:
-            return False, "Смартфон від'єднано"
-        target_dir = remote_dir.rstrip("/") + "/"
-        cmd = ["adb", "-s", resolved_dev, "push", *local_files, target_dir]
-        rc, out, err = self._run_adb_popen_with_progress(
-            cmd, None, lambda _: None, poll_interval=0.1, startupinfo=startupinfo
-        )
-        if self.abort_transfer:
-            raise InterruptedError("Операцію скасовано")
-        if rc == 0:
-            return True, ""
-        return False, err.strip() or out.strip() or "Помилка пакетного adb push"
-
-    def _copy_pc_file_chunked(self, src_file, dst_file, progress_cb):
-        """Копіювання файлу на ПК блоками по 1 МБ для точного прогресу, швидкості та скасування"""
-        if os.path.normcase(os.path.abspath(src_file)) == os.path.normcase(os.path.abspath(dst_file)):
-            raise shutil.SameFileError(f"Вихідний та цільовий файли збігаються: {src_file}")
-        if os.path.exists(dst_file):
-            try:
-                if os.path.samefile(src_file, dst_file):
-                    raise shutil.SameFileError(f"Вихідний та цільовий файли збігаються: {src_file}")
-            except OSError:
-                pass
-
-        chunk_size = 1024 * 1024
-        with open(src_file, 'rb') as fsrc, open(dst_file, 'wb') as fdst:
-            while True:
-                if self.abort_transfer:
-                    fdst.close()
-                    try:
-                        os.remove(dst_file)
-                    except OSError:
-                        pass
-                    raise InterruptedError("Операцію скасовано")
-                chunk = fsrc.read(chunk_size)
-                if not chunk:
-                    break
-                fdst.write(chunk)
-                progress_cb(len(chunk))
-        try:
-            shutil.copystat(src_file, dst_file)
-        except OSError:
-            pass
-
-    def _copy_pc_item_with_progress(self, src_path, dst_path, is_folder, progress_cb):
-        """Рекурсивне копіювання файлу або папки на ПК з підрахунком переданих байтів"""
-        if not is_folder:
-            self._copy_pc_file_chunked(src_path, dst_path, progress_cb)
-            return
-
-        os.makedirs(dst_path, exist_ok=True)
-        for root_d, dirs, files in os.walk(src_path):
-            rel = os.path.relpath(root_d, src_path)
-            target_root = dst_path if rel == "." else os.path.join(dst_path, rel)
-            os.makedirs(target_root, exist_ok=True)
-            for d in dirs:
-                os.makedirs(os.path.join(target_root, d), exist_ok=True)
-            for fn in files:
-                if self.abort_transfer:
-                    raise InterruptedError("Операцію скасовано")
-                self._copy_pc_file_chunked(
-                    os.path.join(root_d, fn),
-                    os.path.join(target_root, fn),
-                    progress_cb
-                )
-
     def _update_transfer_progress_ui(self, file_pct, total_pct, status_text):
         self.file_progress_bar.configure(mode="determinate", value=file_pct)
         self.file_progress_pct_label.config(text=f"{file_pct:.0f}%")
@@ -2372,493 +1787,32 @@ class ADBFileBrowserApp:
         self, items, src_pane, dst_pane, is_move, delete_source,
         skip_dupes=False, dst_target_dir=None, device_id=None, on_complete=None
     ):
-        src_mode = src_pane.mode
-        dst_mode = dst_pane.mode
-        src_dir = src_pane.current_path
-        dst_dir = dst_target_dir if dst_target_dir else dst_pane.current_path
         dev_id = device_id if device_id is not None else self.current_device_id
-
         total_selected = len(items)
-        success_count = 0
-        skipped_count = 0
-        deleted_count = 0
 
-        case_insensitive = (src_mode == "pc" or dst_mode == "pc")
-        norm_key = (lambda s: s.lower()) if case_insensitive else (lambda s: s)
-        dst_cache_map = (
-            {norm_key(i["name"]): i for i in dst_pane.files_cache}
-            if (not dst_target_dir or dst_target_dir == dst_pane.current_path)
-            else {}
-        )
-
-        startupinfo = None
-        if os.name == 'nt':
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-
-        self.safe_after(0, lambda: self._update_transfer_progress_ui(0, 0, "Підрахунок розміру вибраних файлів..."))
-
-        # 1. Формуємо чергу (відсіюємо дублікати, розгортаємо папки) та визначаємо обсяг у байтах
-        work_queue = []
-        for item in items:
-            if self.abort_transfer:
-                break
-
-            name = item["name"]
-            is_folder = item["is_dir"]
-            src_path = (
-                item.get("local_full_path")
-                or item.get("remote_full_path")
-                or (f"{src_dir.rstrip('/')}/{name}" if src_mode == "phone" else os.path.join(src_dir, name))
-            )
-            dst_path = f"{dst_dir.rstrip('/')}/{name}" if dst_mode == "phone" else os.path.join(dst_dir, name)
-
-            if is_folder and src_mode == dst_mode and self._is_subpath_conflict(src_mode, src_path, dst_dir):
-                work_queue.append({
-                    "item": item,
-                    "name": name,
-                    "is_folder": True,
-                    "src_path": src_path,
-                    "dst_path": dst_path,
-                    "expected_size": 0,
-                    "error": "Неможливо скопіювати або перемістити папку саму в себе!"
-                })
-                continue
-
-            item_size = item["size"] or 0
-            if skip_dupes and not is_folder:
-                is_dupe = False
-                if dst_mode == "pc" and os.path.exists(dst_path):
-                    try:
-                        if os.path.getsize(dst_path) == item_size:
-                            is_dupe = True
-                    except OSError:
-                        pass
-                elif dst_mode == "phone":
-                    existing = dst_cache_map.get(norm_key(name))
-                    if existing and not existing["is_dir"] and existing["size"] == item_size:
-                        is_dupe = True
-
-                if is_dupe:
-                    skipped_count += 1
-                    continue
-
-            rel_dirs = []
-            rel_files = []
-            if is_folder and not (src_mode == "phone" and dst_mode == "phone"):
-                if src_mode == "pc":
-                    rel_dirs, all_files = self._collect_pc_folder_tree(src_path)
-                else:
-                    rel_dirs, all_files = self._collect_phone_folder_tree(src_path, device_id=dev_id)
-
-                if skip_dupes and all_files:
-                    existing_phone_files = {}
-                    if dst_mode == "phone":
-                        existing_dst = dst_cache_map.get(norm_key(name))
-                        if (existing_dst and existing_dst["is_dir"]) or self._verify_phone_item(dst_path, True, 0, device_id=dev_id):
-                            _, dst_existing_list = self._collect_phone_folder_tree(dst_path, device_id=dev_id)
-                            existing_phone_files = {norm_key(k): v for k, v in dst_existing_list}
-
-                    filtered_files = []
-                    for rel_f, f_sz in all_files:
-                        is_nested_dupe = False
-                        if dst_mode == "pc":
-                            l_dst = os.path.join(dst_path, *rel_f.split("/"))
-                            try:
-                                if os.path.isfile(l_dst) and os.path.getsize(l_dst) == f_sz:
-                                    is_nested_dupe = True
-                            except OSError:
-                                pass
-                        elif dst_mode == "phone":
-                            nk = norm_key(rel_f)
-                            if nk in existing_phone_files and existing_phone_files[nk] == f_sz:
-                                is_nested_dupe = True
-                        if not is_nested_dupe:
-                            filtered_files.append((rel_f, f_sz))
-                    rel_files = filtered_files
-                else:
-                    rel_files = all_files
-
-                # Якщо всі вкладені файли і папки вже є в цілі та пропуск дублікатів увімкнений
-                if skip_dupes and all_files and not rel_files:
-                    dst_dir_exists = os.path.isdir(dst_path) if dst_mode == "pc" else (
-                        (dst_cache_map.get(norm_key(name), {}).get("is_dir"))
-                        or self._verify_phone_item(dst_path, True, 0, device_id=dev_id)
-                    )
-                    if dst_dir_exists:
-                        skipped_count += 1
-                        continue
-
-                expected_size = sum(sz for _, sz in rel_files)
-            elif is_folder:
-                expected_size = self._get_phone_path_size(src_path, is_dir=True, device_id=dev_id)
-            else:
-                if src_mode == "pc":
-                    expected_size = get_local_path_size(src_path)
-                else:
-                    expected_size = (
-                        item["size"]
-                        if item["size"] is not None
-                        else self._get_phone_path_size(src_path, is_dir=False, device_id=dev_id)
-                    )
-
-            work_queue.append({
-                "item": item,
-                "name": name,
-                "is_folder": is_folder,
-                "src_path": src_path,
-                "dst_path": dst_path,
-                "rel_dirs": rel_dirs,
-                "rel_files": rel_files,
-                "expected_size": max(0, expected_size or 0)
-            })
-
-        total_to_transfer = len(work_queue)
-        total_batch_bytes = sum(entry["expected_size"] for entry in work_queue)
-        tracker = SpeedTracker(total_batch_bytes)
-        bytes_done_before = 0
-        last_ui_time = 0.0
-        action_word = "Переміщення" if is_move else "Копіювання"
-
-        def report_progress(idx, name, cur_bytes, expected_size, force=False):
-            nonlocal last_ui_time
-            now = time.monotonic()
-            if not force and (now - last_ui_time) < 0.09:
-                return
-            last_ui_time = now
-
-            cur_clamped = min(cur_bytes, expected_size) if expected_size > 0 else cur_bytes
-            total_done = bytes_done_before + cur_clamped
-
-            if expected_size > 0:
-                file_pct = min(100.0, (cur_clamped / expected_size) * 100.0)
-            else:
-                file_pct = 100.0 if force else 0.0
-
-            if total_batch_bytes > 0:
-                total_pct = min(100.0, (total_done / total_batch_bytes) * 100.0)
-            else:
-                total_pct = min(100.0, ((idx - 1 + file_pct / 100.0) / max(1, total_to_transfer)) * 100.0)
-
-            speed_bps, eta_sec = tracker.update(total_done)
-            speed_str = f"{format_size(speed_bps)}/с" if speed_bps > 0 else "розрахунок..."
-            eta_str = f"~{format_eta(eta_sec)}" if eta_sec is not None else "--:--"
-
-            size_part = f"({format_size(cur_clamped)} / {format_size(expected_size)})" if expected_size > 0 else ""
-            total_part = f" | Всього: {format_size(total_done)} / {format_size(total_batch_bytes)}" if total_batch_bytes > 0 else ""
-            status_txt = f"[{idx}/{total_to_transfer}] {action_word}: {name} {size_part}{total_part} | 🚀 {speed_str} | ⏱️ Залишилось: {eta_str}"
-
+        def on_progress(file_pct, total_pct, status_txt):
             self.safe_after(0, self._update_transfer_progress_ui, file_pct, total_pct, status_txt)
 
-        # 2. Виконуємо перенесення кожного елемента
-        for idx, entry in enumerate(work_queue, start=1):
-            if self.abort_transfer:
-                break
+        def on_error(name, err_msg):
+            self.safe_after(
+                0,
+                lambda n=name, e=err_msg: messagebox.showerror(
+                    "Помилка операції", f"Не вдалося обробити «{n}»:\n{e}"
+                ),
+            )
 
-            item = entry["item"]
-            name = entry["name"]
-            is_folder = entry["is_folder"]
-            src_path = entry["src_path"]
-            dst_path = entry["dst_path"]
-            expected_size = entry["expected_size"]
-
-            if entry.get("error"):
-                self.safe_after(0, lambda n=name, e=entry["error"]: messagebox.showerror("Помилка операції", f"Не вдалося обробити «{n}»:\n{e}"))
-                continue
-
-            report_progress(idx, name, 0, expected_size, force=True)
-
-            ok = False
-            err_msg = ""
-            bytes_done_in_entry = 0
-
-            try:
-                # Сценарій 1: Телефон -> ПК (adb pull)
-                if src_mode == "phone" and dst_mode == "pc":
-                    if not is_folder:
-                        ok, err_msg = self._pull_phone_file(
-                            src_path, dst_path,
-                            lambda cur: report_progress(idx, name, cur, expected_size),
-                            startupinfo,
-                            device_id=dev_id
-                        )
-                        if ok and delete_source:
-                            verified = os.path.exists(dst_path) and (expected_size == 0 or os.path.getsize(dst_path) == expected_size)
-                            if verified:
-                                safe_src = src_path.replace("'", "'\\''")
-                                r_del, _, _ = self.execute_adb(["shell", f"rm -f '{safe_src}'"], device_id=dev_id)
-                                if r_del == 0:
-                                    deleted_count += 1
-                    else:
-                        os.makedirs(dst_path, exist_ok=True)
-                        for rel_d in entry["rel_dirs"]:
-                            if rel_d:
-                                os.makedirs(os.path.join(dst_path, *rel_d.split("/")), exist_ok=True)
-
-                        all_verified = True
-                        for rel_f, f_size in entry["rel_files"]:
-                            if self.abort_transfer:
-                                raise InterruptedError("Операцію скасовано")
-                            r_file = f"{src_path.rstrip('/')}/{rel_f}"
-                            l_file = os.path.join(dst_path, *rel_f.split("/"))
-                            disp_name = f"{name}/{rel_f}"
-                            report_progress(idx, disp_name, 0, f_size, force=True)
-                            f_ok, f_err = self._pull_phone_file(
-                                r_file, l_file,
-                                lambda cur, dn=disp_name, fs=f_size: report_progress(idx, dn, cur, fs),
-                                startupinfo,
-                                device_id=dev_id
-                            )
-                            if not f_ok:
-                                all_verified = False
-                                raise RuntimeError(f"Файл «{rel_f}»: {f_err}")
-                            report_progress(idx, disp_name, f_size, f_size, force=True)
-                            bytes_done_before += f_size
-                            bytes_done_in_entry += f_size
-                            if not (os.path.exists(l_file) and (f_size == 0 or os.path.getsize(l_file) == f_size)):
-                                all_verified = False
-
-                        ok = True
-                        if delete_source and all_verified and os.path.isdir(dst_path):
-                            safe_src = src_path.replace("'", "'\\''")
-                            r_del, _, _ = self.execute_adb(["shell", f"rm -rf '{safe_src}'"], device_id=dev_id, timeout=60)
-                            if r_del == 0:
-                                deleted_count += 1
-
-                # Сценарій 2: ПК -> Телефон (adb push)
-                elif src_mode == "pc" and dst_mode == "phone":
-                    if not is_folder:
-                        ok, err_msg = self._push_pc_file(
-                            src_path, dst_path,
-                            lambda cur: report_progress(idx, name, cur, expected_size),
-                            startupinfo,
-                            device_id=dev_id,
-                            expected_size=expected_size
-                        )
-                        if ok and delete_source and self._verify_phone_item(dst_path, False, expected_size, device_id=dev_id):
-                            try:
-                                os.remove(src_path)
-                                deleted_count += 1
-                            except Exception:
-                                pass
-                    else:
-                        remote_dirs = [dst_path] + [f"{dst_path.rstrip('/')}/{rd}" for rd in entry["rel_dirs"] if rd]
-                        self._ensure_phone_dirs(remote_dirs, device_id=dev_id)
-
-                        # Групуємо дрібні файли (< 4 МБ) за цільовою підпапкою у пакети для одного виклику adb push
-                        small_threshold = 4 * 1024 * 1024
-                        pending_dir = None
-                        pending_batch = []
-                        pending_chars = 0
-
-                        def flush_batch():
-                            nonlocal pending_dir, pending_batch, pending_chars, bytes_done_before, bytes_done_in_entry
-                            if not pending_batch:
-                                return
-                            b_files = [lf for lf, _, _ in pending_batch]
-                            b_bytes = sum(fs for _, _, fs in pending_batch)
-                            first_rel = pending_batch[0][1]
-                            disp_b = f"{name}/{first_rel}" if len(pending_batch) == 1 else f"{name}/... ({len(pending_batch)} ф.)"
-                            report_progress(idx, disp_b, 0, b_bytes, force=True)
-                            b_ok, b_err = self._push_pc_files_batch(b_files, pending_dir, startupinfo, device_id=dev_id)
-                            if not b_ok:
-                                raise RuntimeError(f"Пакет у «{pending_dir}»: {b_err}")
-                            report_progress(idx, disp_b, b_bytes, b_bytes, force=True)
-                            bytes_done_before += b_bytes
-                            bytes_done_in_entry += b_bytes
-                            pending_dir = None
-                            pending_batch = []
-                            pending_chars = 0
-
-                        for rel_f, f_size in entry["rel_files"]:
-                            if self.abort_transfer:
-                                raise InterruptedError("Операцію скасовано")
-                            l_file = os.path.join(src_path, *rel_f.split("/"))
-                            r_file = f"{dst_path.rstrip('/')}/{rel_f}"
-                            r_parent = os.path.dirname(r_file) or dst_path.rstrip("/")
-
-                            if f_size < small_threshold:
-                                if pending_dir is not None and (
-                                    pending_dir != r_parent
-                                    or len(pending_batch) >= 50
-                                    or pending_chars + len(l_file) + 3 > 6000
-                                ):
-                                    flush_batch()
-                                pending_dir = r_parent
-                                pending_batch.append((l_file, rel_f, f_size))
-                                pending_chars += len(l_file) + 3
-                            else:
-                                flush_batch()
-                                disp_name = f"{name}/{rel_f}"
-                                report_progress(idx, disp_name, 0, f_size, force=True)
-                                f_ok, f_err = self._push_pc_file(
-                                    l_file, r_file,
-                                    lambda cur, dn=disp_name, fs=f_size: report_progress(idx, dn, cur, fs),
-                                    startupinfo,
-                                    device_id=dev_id,
-                                    expected_size=f_size
-                                )
-                                if not f_ok:
-                                    raise RuntimeError(f"Файл «{rel_f}»: {f_err}")
-                                report_progress(idx, disp_name, f_size, f_size, force=True)
-                                bytes_done_before += f_size
-                                bytes_done_in_entry += f_size
-
-                        flush_batch()
-
-                        ok = True
-                        if delete_source:
-                            verified = self._verify_phone_item(dst_path, True, 0, device_id=dev_id)
-                            if verified and entry["rel_files"]:
-                                _, dst_files_after = self._collect_phone_folder_tree(dst_path, device_id=dev_id)
-                                dst_map_after = dict(dst_files_after)
-                                for rel_f, f_size in entry["rel_files"]:
-                                    if rel_f not in dst_map_after or (f_size > 0 and dst_map_after[rel_f] != f_size):
-                                        verified = False
-                                        break
-                            if verified:
-                                try:
-                                    shutil.rmtree(src_path)
-                                    deleted_count += 1
-                                except Exception:
-                                    pass
-
-                # Сценарій 3: Телефон -> Телефон (adb shell cp / mv)
-                elif src_mode == "phone" and dst_mode == "phone":
-                    if not dev_id:
-                        raise RuntimeError("Смартфон від'єднано")
-                    safe_src = src_path.replace("'", "'\\''")
-                    safe_dst = f"{dst_dir.rstrip('/')}/".replace("'", "'\\''")
-                    poll_int_phone = 1.0 if ":" in dev_id else 0.5
-                    if delete_source:
-                        cmd_str = f"mv -f '{safe_src}' '{safe_dst}'"
-                        ret, out, err = self.execute_adb(["shell", cmd_str], device_id=dev_id, timeout=60)
-                        if ret == 0:
-                            ok = True
-                            deleted_count += 1
-                        elif is_folder:
-                            # Якщо цільова папка на телефоні вже існує і не порожня — копіюємо з злиттям та видаляємо джерело
-                            rc_cp, out_cp, err_cp = self._run_adb_popen_with_progress(
-                                ["adb", "-s", dev_id, "shell", f"cp -rf '{safe_src}' '{safe_dst}'"],
-                                lambda: self._get_phone_path_size(dst_path, True, device_id=dev_id),
-                                lambda cur: report_progress(idx, name, cur, expected_size),
-                                poll_interval=poll_int_phone,
-                                startupinfo=startupinfo
-                            )
-                            if rc_cp == 0 and not self.abort_transfer:
-                                r_del, _, err_del = self.execute_adb(["shell", f"rm -rf '{safe_src}'"], device_id=dev_id, timeout=60)
-                                ok = True
-                                if r_del == 0:
-                                    deleted_count += 1
-                                elif err_del.strip():
-                                    err_msg = err_del.strip()
-                            else:
-                                err_msg = err_cp.strip() or out_cp.strip() or err.strip() or out.strip() or "Помилка переміщення на телефоні"
-                        else:
-                            err_msg = err.strip() or out.strip() or "Помилка переміщення на телефоні"
-                    else:
-                        flag = "-rf" if is_folder else "-f"
-                        cmd_str = f"cp {flag} '{safe_src}' '{safe_dst}'"
-                        cmd = ["adb", "-s", dev_id, "shell", cmd_str]
-                        max_seen = 0
-                        use_cp_poll = (is_folder or expected_size >= 4 * 1024 * 1024)
-
-                        def poll_cp():
-                            nonlocal max_seen
-                            polled = self._get_phone_path_size(dst_path, is_folder, device_id=dev_id)
-                            if polled > max_seen:
-                                max_seen = polled
-                            return max_seen
-
-                        rc, out, err = self._run_adb_popen_with_progress(
-                            cmd,
-                            poll_cp if use_cp_poll else None,
-                            lambda cur: report_progress(idx, name, cur, expected_size),
-                            poll_interval=poll_int_phone,
-                            startupinfo=startupinfo
-                        )
-                        if rc == 0:
-                            ok = True
-                        else:
-                            err_msg = err.strip() or out.strip() or "Помилка копіювання на телефоні"
-
-                # Сценарій 4: ПК -> ПК (локальне копіювання / переміщення з реальним прогресом)
-                elif src_mode == "pc" and dst_mode == "pc":
-                    if os.path.exists(dst_path):
-                        try:
-                            if os.path.samefile(src_path, dst_path):
-                                raise shutil.SameFileError(f"Вихідний та цільовий шляхи збігаються: {src_path}")
-                        except OSError:
-                            pass
-                    same_drive = os.path.splitdrive(os.path.abspath(src_path))[0].lower() == os.path.splitdrive(os.path.abspath(dst_path))[0].lower()
-                    if delete_source and same_drive and (not is_folder or not os.path.exists(dst_path)):
-                        if os.path.exists(dst_path):
-                            if os.path.isdir(dst_path) and not is_folder:
-                                raise RuntimeError("У цільовій папці вже є каталог з таким ім'ям")
-                            if not os.path.isdir(dst_path):
-                                os.remove(dst_path)
-                        shutil.move(src_path, dst_path)
-                        deleted_count += 1
-                        ok = True
-                    elif not is_folder:
-                        cur_pc_bytes = 0
-
-                        def on_chunk(delta):
-                            nonlocal cur_pc_bytes
-                            cur_pc_bytes += delta
-                            report_progress(idx, name, cur_pc_bytes, expected_size)
-
-                        self._copy_pc_file_chunked(src_path, dst_path, on_chunk)
-                        ok = True
-                        if delete_source:
-                            os.remove(src_path)
-                            deleted_count += 1
-                    else:
-                        os.makedirs(dst_path, exist_ok=True)
-                        for rel_d in entry["rel_dirs"]:
-                            if rel_d:
-                                os.makedirs(os.path.join(dst_path, *rel_d.split("/")), exist_ok=True)
-
-                        for rel_f, f_size in entry["rel_files"]:
-                            if self.abort_transfer:
-                                raise InterruptedError("Операцію скасовано")
-                            l_src = os.path.join(src_path, *rel_f.split("/"))
-                            l_dst = os.path.join(dst_path, *rel_f.split("/"))
-                            disp_name = f"{name}/{rel_f}"
-                            cur_f_bytes = 0
-                            report_progress(idx, disp_name, 0, f_size, force=True)
-
-                            def on_file_chunk(delta, fs=f_size, dn=disp_name):
-                                nonlocal cur_f_bytes
-                                cur_f_bytes += delta
-                                report_progress(idx, dn, cur_f_bytes, fs)
-
-                            self._copy_pc_file_chunked(l_src, l_dst, on_file_chunk)
-                            report_progress(idx, disp_name, f_size, f_size, force=True)
-                            bytes_done_before += f_size
-                            bytes_done_in_entry += f_size
-
-                        ok = True
-                        if delete_source:
-                            if not item["is_link"]:
-                                shutil.rmtree(src_path)
-                            else:
-                                os.remove(src_path)
-                            deleted_count += 1
-
-            except InterruptedError:
-                pass
-            except Exception as e:
-                err_msg = str(e)
-
-            if ok:
-                success_count += 1
-                remaining = max(0, expected_size - bytes_done_in_entry)
-                if remaining > 0 or not is_folder:
-                    report_progress(idx, name, expected_size, expected_size, force=True)
-                    bytes_done_before += remaining
-            elif not self.abort_transfer and err_msg:
-                self.safe_after(0, lambda n=name, e=err_msg: messagebox.showerror("Помилка операції", f"Не вдалося обробити «{n}»:\n{e}"))
+        success_count, skipped_count, deleted_count = self.transfer_engine.execute_transfer(
+            items=items,
+            src_pane=src_pane,
+            dst_pane=dst_pane,
+            is_move=is_move,
+            delete_source=delete_source,
+            skip_dupes=skip_dupes,
+            dst_target_dir=dst_target_dir,
+            device_id=dev_id,
+            on_progress=on_progress,
+            on_error=on_error,
+        )
 
         self.safe_after(
             0,
@@ -2868,11 +1822,12 @@ class ADBFileBrowserApp:
         )
 
     def _on_transfer_finished(self, src_pane, dst_pane, is_move, success, skipped, deleted, total, on_complete=None):
+        aborted = self.transfer_engine.abort_transfer
         self._set_busy(False)
         self.file_progress_bar.stop()
         self.progress_bar.stop()
 
-        if not self.abort_transfer:
+        if not aborted:
             self.file_progress_bar.configure(mode="determinate", value=100)
             self.file_progress_pct_label.config(text="100%")
             self.progress_bar.configure(mode="determinate", value=100)
@@ -2884,12 +1839,12 @@ class ADBFileBrowserApp:
 
         if on_complete is not None:
             try:
-                on_complete(success, skipped, total, self.abort_transfer)
+                on_complete(success, skipped, total, aborted)
             except Exception:
                 pass
 
         op_name = "Переміщення" if is_move else "Копіювання"
-        if self.abort_transfer:
+        if aborted:
             status = f"{op_name} зупинено. Оброблено: {success}, пропущено: {skipped} з {total}."
             self.progress_status_label.config(text=status)
         else:
@@ -3093,11 +2048,7 @@ class ADBFileBrowserApp:
                 shell32.DragAcceptFiles(hwnd, False)
             except Exception:
                 pass
-        if self.transfer_process and self.transfer_process.poll() is None:
-            try:
-                self.transfer_process.terminate()
-            except Exception:
-                pass
+        self.transfer_engine.request_abort()
         self.root.destroy()
 
 
