@@ -685,22 +685,29 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                                 pass
 
             elif preset_key == "whatsapp":
-                summary_text = "Медіа та голосові WhatsApp"
-                paths = [
-                    "/sdcard/Android/media/com.whatsapp",
-                    "/sdcard/WhatsApp"
+                summary_text = "Медіа та голосові WhatsApp (без резервних копій чатів Databases)"
+                media_roots = [
+                    "/sdcard/Android/media/com.whatsapp/WhatsApp/Media",
+                    "/sdcard/WhatsApp/Media"
                 ]
-                cmd = f"du -sk {' '.join(paths)} 2>/dev/null"
+                cmd = f"du -d 1 -k {' '.join(p + '/' for p in media_roots)} 2>/dev/null"
                 ret, out, err = execute_adb_command(["shell", cmd], self.device_id, timeout=30)
-                if ret == 0 and out:
+                if out:
+                    norm_roots = {r.rstrip("/") for r in media_roots}
                     for line in out.strip().split("\n"):
                         p = line.strip().split("\t", 1)
                         if len(p) == 2:
                             try:
                                 sz = int(p[0]) * 1024
                                 path = p[1].strip()
+                                norm_p = path.rstrip("/")
+                                if norm_p in norm_roots:
+                                    continue
+                                base_name = os.path.basename(norm_p)
+                                if base_name.lower() in ("databases", "backups"):
+                                    continue
                                 items.append({
-                                    "name": f"💬 {os.path.basename(path)}",
+                                    "name": f"💬 {base_name}",
                                     "size": sz,
                                     "size_str": format_size(sz),
                                     "type": "WhatsApp медіа",
@@ -816,26 +823,35 @@ class SpaceAnalyzerDialog(tk.Toplevel):
 
     # ---------------- Дії над вибраними об'єктами ----------------
 
-    def _get_active_selection(self):
-        """Отримує список вибраних шляхів із поточної активної вкладки"""
+    def _get_active_selection_entries(self):
+        """Отримує список словників {path, type} вибраних об'єктів із активної вкладки"""
         current_tab_idx = self.notebook.index(self.notebook.select())
         if current_tab_idx == 0:
             tree = self.tree_folders
             path_idx = 3
+            type_idx = None
         elif current_tab_idx == 1:
             tree = self.tree_heavy
             path_idx = 4
+            type_idx = 2
         else:
             tree = self.tree_presets
             path_idx = 3
+            type_idx = 2
 
         selected = tree.selection()
-        paths = []
+        entries = []
         for s in selected:
             val = tree.item(s)["values"]
             if val and len(val) > path_idx:
-                paths.append(str(val[path_idx]))
-        return paths, tree
+                item_type = str(val[type_idx]) if (type_idx is not None and len(val) > type_idx) else ""
+                entries.append({"path": str(val[path_idx]), "type": item_type})
+        return entries, tree
+
+    def _get_active_selection(self):
+        """Отримує список вибраних шляхів із поточної активної вкладки"""
+        entries, tree = self._get_active_selection_entries()
+        return [e["path"] for e in entries], tree
 
     def action_open_in_manager(self):
         """Відкриває вибрану папку в активній панелі основного вікна"""
@@ -895,18 +911,37 @@ class SpaceAnalyzerDialog(tk.Toplevel):
 
     def action_delete_selected(self):
         """Безпечне видалення вибраних файлів або папок на телефоні"""
-        paths, tree = self._get_active_selection()
+        entries, tree = self._get_active_selection_entries()
+        paths = [e["path"] for e in entries]
         if not paths:
             messagebox.showinfo("Вибір", "Оберіть об'єкти для видалення.")
             return
 
-        # Захист від випадкового видалення кореня
+        # Захист від випадкового видалення кореня або резервних копій чатів WhatsApp
+        forbidden_roots = {"", "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0"}
+        whatsapp_protected = []
         for p in paths:
-            if p.rstrip("/") in ["", "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0"]:
+            norm_p = p.rstrip("/")
+            if norm_p in forbidden_roots:
                 messagebox.showerror("Заборонено", "Видалення кореневої папки сховища неможливе з міркувань безпеки!")
                 return
+            lower_p = norm_p.lower()
+            if lower_p in ("/sdcard/whatsapp", "/sdcard/android/media/com.whatsapp", "/sdcard/android/media/com.whatsapp/whatsapp") or (
+                "whatsapp" in lower_p and os.path.basename(lower_p) in ("databases", "backups")
+            ):
+                whatsapp_protected.append(p)
 
-        count = len(paths)
+        if whatsapp_protected:
+            if not messagebox.askyesno(
+                "Небезпека втрати чатів WhatsApp!",
+                "⚠️ УВАГА! Серед вибраного є каталог резервних копій листування WhatsApp (Databases / Backups):\n\n"
+                + "\n".join(whatsapp_protected[:3])
+                + "\n\nВидалення знищить локальні бекапи чатів! Все одно продовжити?",
+                icon="warning"
+            ):
+                return
+
+        count = len(entries)
         preview_text = "\n".join(paths[:5]) + ("\n..." if count > 5 else "")
         msg = f"Ви дійсно бажаєте НАЗАВЖДИ ВИДАЛИТИ з телефона {count} об'єктів?\n\n{preview_text}\n\nЦю дію неможливо скасувати!"
         if not messagebox.askyesno("Підтвердження видалення", msg, icon="warning"):
@@ -916,10 +951,15 @@ class SpaceAnalyzerDialog(tk.Toplevel):
 
         def task():
             deleted_count = 0
-            for p in paths:
-                # rm -rf
+            for entry in entries:
+                p = entry["path"]
                 safe_p = p.replace("'", "'\\''")
-                ret, _, err = execute_adb_command(["shell", f"rm -rf '{safe_p}' 2>/dev/null"], self.device_id, timeout=30)
+                if entry["type"] == "Порожня папка":
+                    # Використовуємо rmdir замість rm -rf, щоб не знищити файли, якщо в папку щось записали після сканування
+                    del_cmd = f"rmdir '{safe_p}'"
+                else:
+                    del_cmd = f"rm -rf '{safe_p}'"
+                ret, _, err = execute_adb_command(["shell", del_cmd], self.device_id, timeout=30)
                 if ret == 0:
                     deleted_count += 1
 

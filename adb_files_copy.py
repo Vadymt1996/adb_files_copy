@@ -1820,21 +1820,41 @@ class ADBFileBrowserApp:
             return
 
         items = []
+        skipped_same_dir = 0
+        target_norm = os.path.normcase(os.path.abspath(target_dir)) if target_pane.mode == "pc" else None
+
         for p in dropped_paths:
             if not os.path.exists(p):
                 continue
-            is_dir = os.path.isdir(p)
-            name = os.path.basename(p.rstrip(r"\/"))
-            sz = get_local_path_size(p) if is_dir else os.path.getsize(p)
+            clean_p = p.rstrip(r"\/")
+            if not clean_p:
+                continue
+            is_dir = os.path.isdir(clean_p)
+            if target_pane.mode == "pc":
+                src_parent_norm = os.path.normcase(os.path.abspath(os.path.dirname(clean_p)))
+                if src_parent_norm == target_norm:
+                    skipped_same_dir += 1
+                    continue
+                if is_dir and self._is_subpath_conflict("pc", clean_p, target_dir):
+                    messagebox.showwarning(
+                        "Неприпустима операція",
+                        f"Неможливо скопіювати папку саму в себе або її підпапку:\n{clean_p}"
+                    )
+                    continue
+            name = os.path.basename(clean_p)
+            sz = get_local_path_size(clean_p) if is_dir else os.path.getsize(clean_p)
             items.append({
                 "name": name,
                 "is_dir": is_dir,
+                "is_link": os.path.islink(clean_p),
                 "size": sz,
                 "date": "",
-                "local_full_path": p
+                "local_full_path": clean_p
             })
 
         if not items:
+            if skipped_same_dir > 0:
+                messagebox.showinfo("Однакова папка", "Перетягнуті елементи вже знаходяться у цільовій папці!")
             return
 
         total_size = sum(i["size"] for i in items if i["size"])
@@ -2137,6 +2157,15 @@ class ADBFileBrowserApp:
 
     def _copy_pc_file_chunked(self, src_file, dst_file, progress_cb):
         """Копіювання файлу на ПК блоками по 1 МБ для точного прогресу, швидкості та скасування"""
+        if os.path.normcase(os.path.abspath(src_file)) == os.path.normcase(os.path.abspath(dst_file)):
+            raise shutil.SameFileError(f"Вихідний та цільовий файли збігаються: {src_file}")
+        if os.path.exists(dst_file):
+            try:
+                if os.path.samefile(src_file, dst_file):
+                    raise shutil.SameFileError(f"Вихідний та цільовий файли збігаються: {src_file}")
+            except OSError:
+                pass
+
         chunk_size = 1024 * 1024
         with open(src_file, 'rb') as fsrc, open(dst_file, 'wb') as fdst:
             while True:
@@ -2530,6 +2559,12 @@ class ADBFileBrowserApp:
 
                 # Сценарій 4: ПК -> ПК (локальне копіювання / переміщення з реальним прогресом)
                 elif src_mode == "pc" and dst_mode == "pc":
+                    if os.path.exists(dst_path):
+                        try:
+                            if os.path.samefile(src_path, dst_path):
+                                raise shutil.SameFileError(f"Вихідний та цільовий шляхи збігаються: {src_path}")
+                        except OSError:
+                            pass
                     same_drive = os.path.splitdrive(os.path.abspath(src_path))[0].lower() == os.path.splitdrive(os.path.abspath(dst_path))[0].lower()
                     if delete_source and same_drive and (not is_folder or not os.path.exists(dst_path)):
                         if os.path.exists(dst_path):
@@ -2681,6 +2716,9 @@ class ADBFileBrowserApp:
         if not new_name or not new_name.strip() or new_name.strip() == old_name:
             return
         new_name = new_name.strip()
+        if "/" in new_name or "\\" in new_name or new_name in (".", ".."):
+            messagebox.showerror("Помилка", "Некоректна назва файлу або папки (не використовуйте символи '/' або '\\')!")
+            return
 
         if pane.mode == "phone":
             if not self.current_device_id:
@@ -2688,10 +2726,13 @@ class ADBFileBrowserApp:
                 return
             old_path = f"{pane.current_path.rstrip('/')}/{old_name}".replace("'", "'\\''")
             new_path = f"{pane.current_path.rstrip('/')}/{new_name}".replace("'", "'\\''")
-            ret, out, err = self.execute_adb(["shell", f"mv '{old_path}' '{new_path}'"])
+            cmd = f"if [ -e '{new_path}' ] || [ -L '{new_path}' ]; then echo '__EXISTS__'; exit 2; fi; mv '{old_path}' '{new_path}'"
+            ret, out, err = self.execute_adb(["shell", cmd])
             if ret == 0:
                 self.progress_status_label.config(text=f"✏️ Перейменовано: {old_name} ➔ {new_name}")
                 pane.refresh()
+            elif ret == 2 or "__EXISTS__" in out:
+                messagebox.showerror("Помилка", f"Елемент із назвою «{new_name}» вже існує у цій папці!")
             else:
                 messagebox.showerror("Помилка", f"Не вдалося перейменувати:\n{err or out}")
         else:
