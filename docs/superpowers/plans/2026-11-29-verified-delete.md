@@ -801,14 +801,14 @@ class TestPhoneToPhoneMove(unittest.TestCase):
 
 **Files:** Modify `adb_files_copy.py`, `space_analyzer.py`, `README.md`.
 
-- [ ] **Крок 1:** у `adb_files_copy.py` імпортуй `from journal import Journal`; там, де створюється `TransferEngine()` у `ADBFileBrowserApp.__init__`:
+- [x] **Крок 1:** у `adb_files_copy.py` імпортуй `from journal import Journal`; там, де створюється `TransferEngine()` у `ADBFileBrowserApp.__init__`:
 
 ```python
         self.journal = Journal()
         self.transfer_engine = TransferEngine(journal=self.journal)
 ```
 
-- [ ] **Крок 2:** у `_delete_worker`. У гілці телефона після отримання `ret, out, err`:
+- [x] **Крок 2:** у `_delete_worker`. У гілці телефона після отримання `ret, out, err`:
 
 ```python
                 self.journal.record(
@@ -819,7 +819,7 @@ class TestPhoneToPhoneMove(unittest.TestCase):
 
 У гілці ПК: після `deleted += 1` додай `self.journal.record("delete", local_path)`, а в `except Exception as e:` додай `self.journal.record("delete", local_path, result="error", detail=str(e))`.
 
-- [ ] **Крок 3:** у `space_analyzer.py`, `action_delete_selected` → `task()`, після `execute_adb_command(["shell", del_cmd], ...)`:
+- [x] **Крок 3:** у `space_analyzer.py`, `action_delete_selected` → `task()`, після `execute_adb_command(["shell", del_cmd], ...)`:
 
 ```python
                 journal = getattr(self.app, "journal", None)
@@ -830,9 +830,9 @@ class TestPhoneToPhoneMove(unittest.TestCase):
                     )
 ```
 
-- [ ] **Крок 4:** `README.md`: у «Розумна передача та синхронізація» напиши, що при переміщенні оригінал видаляється лише після звірки md5, а дії записуються в `operations.log`. У «Структура проєкту» додай `verify.py`, `journal.py`, `tests/test_verify.py`.
-- [ ] **Крок 5:** усі тести зелені; `python -c "import adb_files_copy, space_analyzer, verify, journal"` без помилок.
-- [ ] **Крок 6:** `git add adb_files_copy.py space_analyzer.py README.md && git commit -m "Log deletions to operations journal"`
+- [x] **Крок 4:** `README.md`: у «Розумна передача та синхронізація» напиши, що при переміщенні оригінал видаляється лише після звірки md5, а дії записуються в `operations.log`. У «Структура проєкту» додай `verify.py`, `journal.py`, `tests/test_verify.py`.
+- [x] **Крок 5:** усі тести зелені; `python -c "import adb_files_copy, space_analyzer, verify, journal"` без помилок.
+- [x] **Крок 6:** `git add adb_files_copy.py space_analyzer.py README.md && git commit -m "Log deletions to operations journal"`
 
 ## Звіт виконавця
 

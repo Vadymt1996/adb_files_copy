@@ -1051,6 +1051,12 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                 else:
                     del_cmd = f"rm -rf '{safe_p}'"
                 ret, out, err = execute_adb_command(["shell", del_cmd], self.device_id, timeout=30)
+                journal = getattr(self.app, "journal", None)
+                if journal is not None:
+                    journal.record(
+                        "delete", p, result="ok" if ret == 0 else "error",
+                        detail="" if ret == 0 else (err or out).strip(),
+                    )
                 if ret == 0:
                     deleted_count += 1
                 else:

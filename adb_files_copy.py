@@ -18,6 +18,7 @@ from adb_client import (
     parse_ls_la,
     run_adb,
 )
+from journal import Journal
 from space_analyzer import SpaceAnalyzerDialog
 from transfer import (
     DummyLocalPane,
@@ -984,7 +985,8 @@ class ADBFileBrowserApp:
         self.running = True
         self.current_device_id = None
         self.device_model = ""
-        self.transfer_engine = TransferEngine()
+        self.journal = Journal()
+        self.transfer_engine = TransferEngine(journal=self.journal)
         self.is_busy = False
         self.is_ejected = False
 
@@ -2017,6 +2019,10 @@ class ADBFileBrowserApp:
                 flag = "-rf" if is_dir else "-f"
                 safe_remote = remote_path.replace("'", "'\\''")
                 ret, out, err = self.execute_adb(["shell", f"rm {flag} '{safe_remote}'"], device_id=device_id, timeout=30)
+                self.journal.record(
+                    "delete", remote_path, result="ok" if ret == 0 else "error",
+                    detail="" if ret == 0 else (err or out).strip(),
+                )
                 if ret == 0:
                     deleted += 1
                 else:
@@ -2030,7 +2036,9 @@ class ADBFileBrowserApp:
                     else:
                         os.remove(local_path)
                     deleted += 1
+                    self.journal.record("delete", local_path)
                 except Exception as e:
+                    self.journal.record("delete", local_path, result="error", detail=str(e))
                     errors.append(f"• {name}: {e}")
 
         def finish():
