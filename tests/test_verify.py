@@ -215,5 +215,54 @@ class TestMoveFromPhone(unittest.TestCase):
         self.assertNotIn("/sdcard/DCIM", self.phone.dirs)
 
 
+class TestPhoneToPhoneMove(unittest.TestCase):
+    def _move(self, answers):
+        engine = TransferEngine()
+        commands, errors = [], []
+
+        def fake(args, device_id=None, timeout=20, strip_output=False):
+            cmd = args[-1]
+            commands.append(cmd)
+            for prefix, reply in answers:
+                if cmd.startswith(prefix):
+                    return reply(cmd) if callable(reply) else reply
+            return 0, "", ""
+
+        with patch("transfer.run_adb", fake), patch("verify.run_adb", fake), patch("adb_client.run_adb", fake):
+            result = engine.execute_transfer(
+                [{"name": "a.jpg", "is_dir": False, "is_link": False, "size": 4}],
+                DummyLocalPane("/sdcard/A", mode="phone"), DummyLocalPane("/sdcard/B", mode="phone"),
+                is_move=True, delete_source=True, device_id="FAKE",
+                on_error=lambda name, err: errors.append(err),
+            )
+        return result, commands, errors
+
+    def test_free_destination_is_a_plain_rename(self):
+        result, commands, errors = self._move([("if [ -e ", (0, "MOVED\n", ""))])
+        self.assertEqual((result, errors), ((1, 0, 1), []))
+        self.assertEqual(len(commands), 1)
+        self.assertNotIn("mv -f", commands[0])
+
+    def test_existing_different_file_is_not_overwritten_or_deleted(self):
+        def md5(cmd):
+            path = shlex.split(cmd)[1]
+            digest = ("a" if "/A/" in path else "b") * 32
+            return 0, f"{digest}  {path}\n", ""
+
+        result, commands, errors = self._move([
+            ("if [ -e ", (0, "EXISTS\n", "")),
+            ("md5sum ", md5),
+            ("[ '/sdcard/A/a.jpg' -ef ", (0, "0\n", "")),
+        ])
+        self.assertEqual(result, (0, 0, 0))
+        self.assertIn("вміст різний", errors[0])
+        self.assertFalse(any(c.startswith("for f in ") for c in commands))
+
+    def test_timeout_during_rename_keeps_source(self):
+        result, commands, errors = self._move([("if [ -e ", (-1, "", "Timeout"))])
+        self.assertEqual(result, (0, 0, 0))
+        self.assertEqual((len(commands), len(errors)), (1, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

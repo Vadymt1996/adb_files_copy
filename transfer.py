@@ -397,6 +397,36 @@ class TransferEngine:
         if not root_gone:
             raise RuntimeError("Оригінал лишено: у папці джерела є файли, яких не було у списку")
 
+    def _phone_rename(self, src_path, dst_path, device_id):
+        """True, якщо перейменовано. False, якщо треба копіювати зі звіркою."""
+        q_src, q_dst = adb_quote(src_path), adb_quote(dst_path)
+        ret, out, err = run_adb(
+            ["shell", f"if [ -e {q_dst} ] || [ -L {q_dst} ]; then echo EXISTS; else mv {q_src} {q_dst} && echo MOVED; fi"],
+            device_id=device_id, timeout=60,
+        )
+        if "MOVED" in out:
+            return True
+        if ret == -1:
+            raise RuntimeError(err or "Стан переміщення невідомий, перевірте обидві папки")
+        return False
+
+    def _phone_copy_missing(self, entry, device_id):
+        """Копіює лише відсутні в цілі файли. Наявні не перезаписує."""
+        src_path, dst_path = entry["src_path"], entry["dst_path"]
+        if entry["is_folder"]:
+            rel_dirs, rel_files = collect_phone_folder_tree(src_path, device_id=device_id)
+            base = dst_path.rstrip("/")
+            ensure_phone_dirs([base] + [f"{base}/{d}" for d in rel_dirs if d], device_id=device_id)
+            entry["rel_dirs"], entry["rel_files"] = rel_dirs, rel_files
+            pairs = [(f"{src_path.rstrip('/')}/{rel}", f"{base}/{rel}") for rel, _ in rel_files]
+        else:
+            pairs = [(src_path, dst_path)]
+        for src, dst in pairs:
+            if self.abort_transfer:
+                raise InterruptedError("Операцію скасовано")
+            q_src, q_dst = adb_quote(src), adb_quote(dst)
+            run_adb(["shell", f"[ -e {q_dst} ] || [ -L {q_dst} ] || cp {q_src} {q_dst}"], device_id=device_id, timeout=600)
+
     def execute_transfer(
         self,
         items,
@@ -768,43 +798,19 @@ class TransferEngine:
                     if not device_id:
                         raise RuntimeError("Смартфон від'єднано")
                     dev_str = str(device_id)
-                    q_src = adb_quote(src_path)
-                    q_dst = adb_quote(f"{dst_dir.rstrip('/')}/")
-                    poll_int_phone = 1.0 if ":" in dev_str else 0.5
 
                     if delete_source:
-                        ret, out, err = run_adb(["shell", f"mv -f {q_src} {q_dst}"], device_id=dev_str, timeout=60)
-                        if ret == 0:
-                            ok = True
-                            deleted_count += 1
-                        elif is_folder:
-                            rc_cp, out_cp, err_cp = self.run_adb_popen_with_progress(
-                                ["adb", "-s", dev_str, "shell", f"cp -rf {q_src} {q_dst}"],
-                                lambda: get_phone_path_size(dst_path, True, device_id=dev_str),
-                                lambda cur: report_progress(idx, name, cur, expected_size),
-                                poll_interval=poll_int_phone,
-                                startupinfo=startupinfo,
-                            )
-                            if rc_cp == 0 and not self.abort_transfer:
-                                r_del, _, err_del = run_adb(
-                                    ["shell", f"rm -rf {q_src}"], device_id=dev_str, timeout=60
-                                )
-                                ok = True
-                                if r_del == 0:
-                                    deleted_count += 1
-                                elif err_del.strip():
-                                    err_msg = err_del.strip()
-                            else:
-                                err_msg = (
-                                    err_cp.strip()
-                                    or out_cp.strip()
-                                    or err.strip()
-                                    or out.strip()
-                                    or "Помилка переміщення на телефоні"
-                                )
+                        if self._phone_rename(src_path, dst_path, dev_str):
+                            self.journal.record("move", src_path, dst_path)
                         else:
-                            err_msg = err.strip() or out.strip() or "Помилка переміщення на телефоні"
+                            self._phone_copy_missing(entry, dev_str)
+                            self._remove_source(entry, "phone", "phone", dev_str)
+                        deleted_count += 1
+                        ok = True
                     else:
+                        q_src = adb_quote(src_path)
+                        q_dst = adb_quote(f"{dst_dir.rstrip('/')}/")
+                        poll_int_phone = 1.0 if ":" in dev_str else 0.5
                         flag = "-rf" if is_folder else "-f"
                         cmd = ["adb", "-s", dev_str, "shell", f"cp {flag} {q_src} {q_dst}"]
                         max_seen = 0

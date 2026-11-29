@@ -688,7 +688,7 @@ from verify import remove_empty_dirs, remove_verified
 
 **Files:** Modify `transfer.py`, `tests/test_verify.py`.
 
-- [ ] **Крок 1: тести.**
+- [x] **Крок 1: тести.**
 
 ```python
 class TestPhoneToPhoneMove(unittest.TestCase):
@@ -740,8 +740,8 @@ class TestPhoneToPhoneMove(unittest.TestCase):
         self.assertEqual((len(commands), len(errors)), (1, 1))
 ```
 
-- [ ] **Крок 2:** тести падають.
-- [ ] **Крок 3:** додай методи в `TransferEngine`:
+- [x] **Крок 2:** тести падають.
+- [x] **Крок 3:** додай методи в `TransferEngine`:
 
 ```python
     def _phone_rename(self, src_path, dst_path, device_id):
@@ -777,7 +777,7 @@ class TestPhoneToPhoneMove(unittest.TestCase):
 
 Невдале `cp` окремо не перевіряється: звірка md5 не пропустить видалення.
 
-- [ ] **Крок 4:** у сценарії 3 заміни всю гілку `if delete_source:` (з `mv -f`, `cp -rf`, `rm -rf`) на:
+- [x] **Крок 4:** у сценарії 3 заміни всю гілку `if delete_source:` (з `mv -f`, `cp -rf`, `rm -rf`) на:
 
 ```python
                     if delete_source:
@@ -792,8 +792,8 @@ class TestPhoneToPhoneMove(unittest.TestCase):
 
 Гілка `else:` (звичайне копіювання) не змінюється.
 
-- [ ] **Крок 5:** тести зелені.
-- [ ] **Крок 6:** `git add transfer.py tests/test_verify.py && git commit -m "Verify phone-to-phone moves and never overwrite"`
+- [x] **Крок 5:** тести зелені.
+- [x] **Крок 6:** `git add transfer.py tests/test_verify.py && git commit -m "Verify phone-to-phone moves and never overwrite"`
 
 ---
 
