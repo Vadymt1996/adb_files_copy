@@ -264,5 +264,52 @@ class TestPhoneToPhoneMove(unittest.TestCase):
         self.assertEqual((len(commands), len(errors)), (1, 1))
 
 
+class TestPcFolderMove(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.src = os.path.join(self.tmp, "src")
+        self.dst = os.path.join(self.tmp, "dst")
+        os.makedirs(self.src)
+        self.errors = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _move(self, name, skip_dupes=False):
+        return TransferEngine().execute_transfer(
+            [{"name": name, "is_dir": True, "is_link": False, "size": None}],
+            DummyLocalPane(self.src, mode="pc"), DummyLocalPane(self.dst, mode="pc"),
+            is_move=True, delete_source=True, skip_dupes=skip_dupes,
+            on_error=lambda n, err: self.errors.append(err),
+        )
+
+    @unittest.skipUnless(os.name == "nt", "junction є лише на Windows")
+    def test_source_folder_that_is_a_junction_keeps_its_target(self):
+        import _winapi
+
+        target = os.path.join(self.tmp, "real_photos")
+        _write(os.path.join(target, "a.jpg"), b"AAAA")
+        _write(os.path.join(target, "sub", "b.jpg"), b"BBBB")
+        os.makedirs(os.path.join(self.dst, "Photos"))  # злиття: шлях з копіюванням, не rename
+        _winapi.CreateJunction(target, os.path.join(self.src, "Photos"))
+
+        self.assertEqual(self._move("Photos"), (0, 0, 0))
+        self.assertTrue(os.path.isfile(os.path.join(target, "a.jpg")))
+        self.assertTrue(os.path.isfile(os.path.join(target, "sub", "b.jpg")))
+        self.assertTrue(os.path.isdir(os.path.join(self.src, "Photos")))
+        self.assertTrue(os.path.isfile(os.path.join(self.dst, "Photos", "sub", "b.jpg")))
+        self.assertIn("junction", self.errors[0])
+
+    def test_all_duplicates_move_keeps_empty_subfolders(self):
+        _write(os.path.join(self.src, "Album", "a.jpg"), b"AAAA")
+        os.makedirs(os.path.join(self.src, "Album", "empty", "deeper"))
+        _write(os.path.join(self.dst, "Album", "a.jpg"), b"AAAA")
+
+        self.assertEqual(self._move("Album", skip_dupes=True), (0, 1, 1))
+        self.assertFalse(os.path.exists(os.path.join(self.src, "Album")))
+        self.assertTrue(os.path.isdir(os.path.join(self.dst, "Album", "empty", "deeper")))
+
+
 if __name__ == "__main__":
     unittest.main()

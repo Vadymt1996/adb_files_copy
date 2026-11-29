@@ -1,6 +1,7 @@
 """Звірка вмісту за md5 і видалення лише підтверджених копій."""
 import hashlib
 import os
+import stat
 
 from adb_client import adb_quote, run_adb
 from journal import NullJournal
@@ -99,6 +100,18 @@ def _aliased_sources(pairs, src_mode, dst_mode, device_id):
             answers = ["1"] * len(batch)
         aliased.update(pair[0] for pair, answer in zip(batch, answers) if answer != "0")
     return aliased
+
+
+def is_link_or_junction(path):
+    """True для symlink і junction. islink() junction не бачить; неясність вважається посиланням."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    junction_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    return stat.S_ISLNK(st.st_mode) or (
+        junction_tag is not None and getattr(st, "st_reparse_tag", 0) == junction_tag
+    )
 
 
 def _reached_through_link(path, root):

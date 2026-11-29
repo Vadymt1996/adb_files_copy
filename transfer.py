@@ -17,7 +17,7 @@ from adb_client import (
     verify_phone_item,
 )
 from journal import NullJournal
-from verify import remove_empty_dirs, remove_verified
+from verify import is_link_or_junction, remove_empty_dirs, remove_verified
 
 
 class DummyLocalPane:
@@ -371,6 +371,10 @@ class TransferEngine:
         if src_mode == "pc" and entry["is_folder"] and entry["item"].get("is_link"):
             os.rmdir(src_root)  # прибираємо лише саме посилання
             return
+        if src_mode == "pc" and entry["is_folder"] and is_link_or_junction(src_root):
+            # junction виглядає звичайною папкою, але її вміст належить іншій папці
+            self.journal.record("keep-source", src_root, dst_root, "kept", "джерело є junction")
+            raise RuntimeError("Оригінал лишено: папка є junction, її вміст належить іншій папці")
 
         def join(mode, root, rel):
             return f"{root.rstrip('/')}/{rel}" if mode == "phone" else os.path.join(root, *rel.split("/"))
@@ -678,6 +682,16 @@ class TransferEngine:
 
             try:
                 if entry.get("only_dupes"):
+                    if is_folder:
+                        # без цього порожні підпапки джерела зникли б, не з'явившись у призначенні
+                        sub_dirs = [d for d in entry["rel_dirs"] if d]
+                        if dst_mode == "pc":
+                            for rel_d in sub_dirs:
+                                os.makedirs(os.path.join(dst_path, *rel_d.split("/")), exist_ok=True)
+                        else:
+                            ensure_phone_dirs(
+                                [f"{dst_path.rstrip('/')}/{d}" for d in sub_dirs], device_id=device_id
+                            )
                     self._remove_source(entry, src_mode, dst_mode, device_id)
                     skipped_count += 1
                     deleted_count += 1
