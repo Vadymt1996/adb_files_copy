@@ -119,7 +119,7 @@ class NullJournal:
 
 **Files:** Create `verify.py`; Modify `tests/test_verify.py`.
 
-- [ ] **Крок 1: тести.** Додай у `tests/test_verify.py` (імпорти нагору):
+- [x] **Крок 1: тести.** Додай у `tests/test_verify.py` (імпорти нагору):
 
 ```python
 from verify import remove_empty_dirs, remove_verified
@@ -207,8 +207,8 @@ class TestRemoveVerifiedOnPc(unittest.TestCase):
         self.assertTrue(os.path.exists(self._p("src", "sub", "new")))
 ```
 
-- [ ] **Крок 2:** тести падають з `ModuleNotFoundError: verify`.
-- [ ] **Крок 3:** створи `verify.py`:
+- [x] **Крок 2:** тести падають з `ModuleNotFoundError: verify`.
+- [x] **Крок 3:** створи `verify.py`:
 
 ```python
 """Звірка вмісту за md5 і видалення лише підтверджених копій."""
@@ -411,8 +411,8 @@ def remove_empty_dirs(mode, root, rel_dirs, device_id=None):
     return out.strip() == "GONE"
 ```
 
-- [ ] **Крок 4:** тести зелені.
-- [ ] **Крок 5:** `git add verify.py tests/test_verify.py && git commit -m "Add md5-verified source removal"`
+- [x] **Крок 4:** тести зелені.
+- [x] **Крок 5:** `git add verify.py tests/test_verify.py && git commit -m "Add md5-verified source removal"`
 
 ---
 
