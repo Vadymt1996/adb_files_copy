@@ -18,3 +18,4 @@ env/
 
 # Local configs
 wifi_history.json
+operations.log

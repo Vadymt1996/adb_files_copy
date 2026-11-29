@@ -45,7 +45,7 @@
 
 **Files:** Create `journal.py`, `tests/test_verify.py`.
 
-- [ ] **Крок 1: тест.** Створи `tests/test_verify.py`:
+- [x] **Крок 1: тест.** Створи `tests/test_verify.py`:
 
 ```python
 import os
@@ -77,8 +77,8 @@ if __name__ == "__main__":
     unittest.main()
 ```
 
-- [ ] **Крок 2:** запусти тести, очікується `ModuleNotFoundError: journal`.
-- [ ] **Крок 3:** створи `journal.py`:
+- [x] **Крок 2:** запусти тести, очікується `ModuleNotFoundError: journal`.
+- [x] **Крок 3:** створи `journal.py`:
 
 ```python
 import os
@@ -110,8 +110,8 @@ class NullJournal:
         pass
 ```
 
-- [ ] **Крок 4:** тести зелені. Додай `operations.log` у `.gitignore`.
-- [ ] **Крок 5:** `git add journal.py tests/test_verify.py .gitignore && git commit -m "Add operations journal"`
+- [x] **Крок 4:** тести зелені. Додай `operations.log` у `.gitignore`.
+- [x] **Крок 5:** `git add journal.py tests/test_verify.py .gitignore && git commit -m "Add operations journal"`
 
 ---
 
