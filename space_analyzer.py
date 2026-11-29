@@ -978,6 +978,11 @@ class SpaceAnalyzerDialog(tk.Toplevel):
                     self.btn_copy_pc.config(state="normal")
                     if aborted:
                         self.lbl_action_status.config(text=f"Копіювання зупинено ({success}/{total}).", fg="#E65100")
+                    elif success + skipped < total:
+                        self.lbl_action_status.config(
+                            text=f"⚠️ Скопійовано на ПК: {success} з {total}, не вдалося: {total - success - skipped}",
+                            fg="#C62828"
+                        )
                     else:
                         self.lbl_action_status.config(
                             text=f"✅ Скопійовано на ПК: {success} з {total} (пропущено дублікатів: {skipped})",

@@ -271,6 +271,104 @@ class TestTransferAndDataSafety(unittest.TestCase):
                     self.assertEqual(f.read(), b"VIDEO_BYTES")
 
 
+class TestPhoneListingFailureNeverDeletes(unittest.TestCase):
+    """Невдалий або неповний список файлів не можна трактувати як порожню папку"""
+
+    ROOT_ONLY = "directory|4096|/sdcard/DCIM/\n"
+
+    @staticmethod
+    def _timeout(cmd):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+
+    @staticmethod
+    def _partial(cmd):
+        if cmd[-1].startswith("find "):
+            return MagicMock(returncode=1, stdout="", stderr="find: error")
+        listing = "/sdcard/DCIM/:\ntotal 4\n-rw-rw---- 1 root sdcard_rw 10 2026-11-20 10:00 a.jpg\n"
+        return MagicMock(returncode=1, stdout=listing, stderr="ls: Permission denied")
+
+    def _transfer(self, listing, src_pane, dst_pane, item_name, is_move):
+        """Запускає передачу однієї папки з повністю імітованим adb"""
+        shell_cmds, errors = [], []
+
+        def fake_run(cmd, **kwargs):
+            shell_cmds.append(cmd[-1])
+            if cmd[-1].startswith(("find ", "ls -laR")):
+                return listing(cmd)
+            return MagicMock(returncode=0, stdout="OK\n", stderr="")
+
+        def fake_pull(remote_file, local_file, progress_cb, device_id, startupinfo=None):
+            with open(local_file, "wb") as f:
+                f.write(b"x" * 10)
+            return True, ""
+
+        engine = TransferEngine()
+        with patch("adb_client.subprocess.run", side_effect=fake_run), \
+             patch.object(engine, "pull_phone_file", side_effect=fake_pull), \
+             patch.object(engine, "push_pc_files_batch", return_value=(True, "")):
+            result = engine.execute_transfer(
+                items=[{"name": item_name, "is_dir": True, "is_link": False, "size": None}],
+                src_pane=src_pane,
+                dst_pane=dst_pane,
+                is_move=is_move,
+                delete_source=is_move,
+                device_id="FAKE",
+                on_error=lambda name, err: errors.append(err),
+            )
+        removals = [c for c in shell_cmds if c.startswith("rm ")]
+        return result, removals, errors
+
+    def test_phone_folder_is_kept_when_listing_fails(self):
+        for listing in (self._timeout, self._partial):
+            for is_move in (True, False):
+                with self.subTest(listing=listing.__name__, is_move=is_move), \
+                     tempfile.TemporaryDirectory() as dst:
+                    result, removals, errors = self._transfer(
+                        listing,
+                        DummyLocalPane("/sdcard", mode="phone"),
+                        DummyLocalPane(dst, mode="pc"),
+                        "DCIM",
+                        is_move,
+                    )
+                    self.assertEqual(result, (0, 0, 0))
+                    self.assertEqual(removals, [])
+                    self.assertEqual(len(errors), 1)
+
+    def test_really_empty_phone_folder_still_moves(self):
+        def empty(cmd):
+            return MagicMock(returncode=0, stdout=self.ROOT_ONLY, stderr="")
+
+        with tempfile.TemporaryDirectory() as dst:
+            result, removals, errors = self._transfer(
+                empty,
+                DummyLocalPane("/sdcard", mode="phone"),
+                DummyLocalPane(dst, mode="pc"),
+                "DCIM",
+                True,
+            )
+            self.assertEqual(result, (1, 0, 1))
+            self.assertEqual(removals, ["rm -rf '/sdcard/DCIM'"])
+            self.assertEqual(errors, [])
+
+    def test_pc_folder_is_kept_when_push_cannot_be_verified(self):
+        with tempfile.TemporaryDirectory() as src:
+            album = os.path.join(src, "Album")
+            os.makedirs(album)
+            with open(os.path.join(album, "a.jpg"), "wb") as f:
+                f.write(b"DATA")
+
+            result, _, errors = self._transfer(
+                self._timeout,
+                DummyLocalPane(src, mode="pc"),
+                DummyLocalPane("/sdcard", mode="phone"),
+                "Album",
+                True,
+            )
+            self.assertEqual(result, (0, 0, 0))
+            self.assertTrue(os.path.isfile(os.path.join(album, "a.jpg")))
+            self.assertEqual(len(errors), 1)
+
+
 class TestUiLogicHeadless(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
@@ -284,6 +382,15 @@ class TestUiLogicHeadless(unittest.TestCase):
             self.root.destroy()
         except Exception:
             pass
+
+    def test_finished_transfer_with_failures_is_not_reported_as_success(self):
+        pane = DummyLocalPane("/tmp")
+        with patch("adb_files_copy.messagebox.showinfo") as mock_info, \
+             patch("adb_files_copy.messagebox.showwarning") as mock_warn:
+            self.app._on_transfer_finished(pane, pane, True, success=0, skipped=0, deleted=0, total=1)
+            mock_info.assert_not_called()
+            mock_warn.assert_called_once()
+        self.assertNotIn("✅", self.app.progress_status_label.cget("text"))
 
     def test_external_drop_into_same_pc_folder_is_blocked(self):
         with tempfile.TemporaryDirectory() as tmpdir:

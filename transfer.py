@@ -445,19 +445,31 @@ class TransferEngine:
             rel_dirs = []
             rel_files = []
             if is_folder and not (src_mode == "phone" and dst_mode == "phone"):
-                if src_mode == "pc":
-                    rel_dirs, all_files = collect_pc_folder_tree(src_path)
-                else:
-                    rel_dirs, all_files = collect_phone_folder_tree(src_path, device_id=device_id)
+                existing_phone_files = {}
+                try:
+                    if src_mode == "pc":
+                        rel_dirs, all_files = collect_pc_folder_tree(src_path)
+                    else:
+                        rel_dirs, all_files = collect_phone_folder_tree(src_path, device_id=device_id)
 
-                if skip_dupes and all_files:
-                    existing_phone_files = {}
-                    if dst_mode == "phone":
+                    if skip_dupes and all_files and dst_mode == "phone":
                         existing_dst = dst_cache_map.get(norm_key(name))
                         if (existing_dst and existing_dst["is_dir"]) or verify_phone_item(dst_path, True, 0, device_id):
                             _, dst_existing_list = collect_phone_folder_tree(dst_path, device_id=device_id)
                             existing_phone_files = {norm_key(k): v for k, v in dst_existing_list}
+                except RuntimeError as e:
+                    work_queue.append({
+                        "item": item,
+                        "name": name,
+                        "is_folder": True,
+                        "src_path": src_path,
+                        "dst_path": dst_path,
+                        "expected_size": 0,
+                        "error": str(e),
+                    })
+                    continue
 
+                if skip_dupes and all_files:
                     filtered_files = []
                     for rel_f, f_sz in all_files:
                         is_nested_dupe = False
@@ -701,7 +713,6 @@ class TransferEngine:
                                 bytes_done_before += f_size
                                 bytes_done_in_entry += f_size
 
-                        ok = True
                         if delete_source:
                             verified = verify_phone_item(dst_path, True, 0, device_id)
                             if verified and entry["rel_files"]:
@@ -711,12 +722,14 @@ class TransferEngine:
                                     if rel_f not in dst_map_after or (f_size > 0 and dst_map_after[rel_f] != f_size):
                                         verified = False
                                         break
-                            if verified:
-                                try:
-                                    shutil.rmtree(src_path)
-                                    deleted_count += 1
-                                except Exception:
-                                    pass
+                            if not verified:
+                                raise RuntimeError("Копію на телефоні не підтверджено, оригінал на ПК не видалено")
+                            try:
+                                shutil.rmtree(src_path)
+                                deleted_count += 1
+                            except Exception:
+                                pass
+                        ok = True
 
                 # Сценарій 3: Телефон -> Телефон (adb shell cp / mv)
                 elif src_mode == "phone" and dst_mode == "phone":

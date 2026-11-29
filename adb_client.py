@@ -356,7 +356,11 @@ def get_phone_path_size(remote_path: str, is_dir: bool, device_id: str) -> int:
 
 
 def collect_phone_folder_tree(remote_dir: str, device_id: str):
-    """Повертає (rel_dirs, rel_files) з відносними POSIX-шляхами для папки на телефоні"""
+    """Повертає (rel_dirs, rel_files) з відносними POSIX-шляхами для папки на телефоні.
+
+    Кидає RuntimeError, якщо повний список отримати не вдалося: порожній результат означає
+    лише справді порожню папку, бо після нього джерело може бути видалене.
+    """
     base = remote_dir.rstrip("/")
     quoted_slash = adb_quote(base + "/")
 
@@ -368,9 +372,10 @@ def collect_phone_folder_tree(remote_dir: str, device_id: str):
     if ret == 0 and out.strip():
         return parse_find_stat_tree(base, out)
 
-    ret2, out2, _ = run_adb(["shell", f"ls -laR {quoted_slash}"], device_id=device_id, timeout=60)
-    if ret2 != 0 and not out2.strip():
-        return [""], []
+    ret2, out2, err2 = run_adb(["shell", f"ls -laR {quoted_slash}"], device_id=device_id, timeout=60)
+    if ret2 != 0 or not out2.strip():
+        reason = err2.strip() or "порожня відповідь ADB"
+        raise RuntimeError(f"Не вдалося отримати повний список файлів у «{base}»: {reason}")
     return parse_ls_lar_tree(base, out2)
 
 

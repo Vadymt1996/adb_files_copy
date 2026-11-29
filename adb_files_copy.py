@@ -1848,17 +1848,26 @@ class ADBFileBrowserApp:
             status = f"{op_name} зупинено. Оброблено: {success}, пропущено: {skipped} з {total}."
             self.progress_status_label.config(text=status)
         else:
-            status = f"✅ {op_name} завершено! Оброблено: {success}"
+            failed = total - success - skipped
+            if failed > 0:
+                status = f"⚠️ {op_name} завершено з помилками. Оброблено: {success}, не вдалося: {failed}"
+            else:
+                status = f"✅ {op_name} завершено! Оброблено: {success}"
             if skipped > 0:
                 status += f", пропущено (дублікати): {skipped}"
             if deleted > 0:
                 status += f", видалено оригіналів: {deleted}"
             self.progress_status_label.config(text=status)
 
-            details = f"{op_name} завершено!\n\n• Вибрано: {total}\n• Успішно оброблено: {success}\n• Пропущено дублікатів: {skipped}"
+            headline = f"{op_name} завершено з помилками." if failed > 0 else f"{op_name} завершено!"
+            details = f"{headline}\n\n• Вибрано: {total}\n• Успішно оброблено: {success}\n• Пропущено дублікатів: {skipped}"
             if deleted > 0:
                 details += f"\n• Видалено з вихідної папки: {deleted}"
-            messagebox.showinfo("Готово", details)
+            if failed > 0:
+                details += f"\n• Не вдалося: {failed}"
+                messagebox.showwarning("Завершено з помилками", details)
+            else:
+                messagebox.showinfo("Готово", details)
 
     # --- Нова папка (F7), Перейменування (F2), Видалення (F8/Del) ---
 
