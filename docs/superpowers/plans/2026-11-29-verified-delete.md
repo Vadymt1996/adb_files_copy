@@ -420,7 +420,7 @@ def remove_empty_dirs(mode, root, rel_dirs, device_id=None):
 
 **Files:** Modify `transfer.py`, `tests/test_verify.py`, `tests/test_core.py`.
 
-- [ ] **Крок 1: тести з імітованим телефоном.** Додай у `tests/test_verify.py`:
+- [x] **Крок 1: тести з імітованим телефоном.** Додай у `tests/test_verify.py`:
 
 ```python
 import hashlib
@@ -530,8 +530,8 @@ class TestMoveFromPhone(unittest.TestCase):
         self.assertEqual(len(self.errors), 1)
 ```
 
-- [ ] **Крок 2:** переконайся, що ці тести падають.
-- [ ] **Крок 3: зміни в `transfer.py`.**
+- [x] **Крок 2:** переконайся, що ці тести падають.
+- [x] **Крок 3: зміни в `transfer.py`.**
 
 Імпорти:
 
@@ -670,7 +670,7 @@ from verify import remove_empty_dirs, remove_verified
                         self.journal.record("move", src_path, dst_path)
 ```
 
-- [ ] **Крок 4:** у `tests/test_core.py` видали **лише** тест `test_really_empty_phone_folder_still_moves`: він очікує `rm -rf`. Натомість додай у `TestMoveFromPhone`:
+- [x] **Крок 4:** у `tests/test_core.py` видали **лише** тест `test_really_empty_phone_folder_still_moves`: він очікує `rm -rf`. Натомість додай у `TestMoveFromPhone`:
 
 ```python
     def test_really_empty_phone_folder_still_moves(self):
@@ -679,8 +679,8 @@ from verify import remove_empty_dirs, remove_verified
         self.assertNotIn("/sdcard/DCIM", self.phone.dirs)
 ```
 
-- [ ] **Крок 5:** усі тести зелені, зокрема `test_critical_bug1_same_file_copy_never_truncates_file` і `test_pc_folder_is_kept_when_push_cannot_be_verified`.
-- [ ] **Крок 6:** `git add transfer.py tests && git commit -m "Delete move sources only after md5 verification"`
+- [x] **Крок 5:** усі тести зелені, зокрема `test_critical_bug1_same_file_copy_never_truncates_file` і `test_pc_folder_is_kept_when_push_cannot_be_verified`.
+- [x] **Крок 6:** `git add transfer.py tests && git commit -m "Delete move sources only after md5 verification"`
 
 ---
 

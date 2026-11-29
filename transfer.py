@@ -16,6 +16,8 @@ from adb_client import (
     run_adb,
     verify_phone_item,
 )
+from journal import NullJournal
+from verify import remove_empty_dirs, remove_verified
 
 
 class DummyLocalPane:
@@ -215,9 +217,10 @@ def copy_pc_file_chunked(src_file: str, dst_file: str, progress_cb, is_aborted_f
 class TransferEngine:
     """Рушій передачі файлів між панелями (Телефон ⇄ ПК, Телефон ⇄ Телефон, ПК ⇄ ПК)"""
 
-    def __init__(self):
+    def __init__(self, journal=None):
         self.current_process = None
         self.abort_transfer = False
+        self.journal = journal or NullJournal()
 
     def reset(self):
         self.abort_transfer = False
@@ -361,6 +364,39 @@ class TransferEngine:
             return True, ""
         return False, err.strip() or out.strip() or "Помилка пакетного adb push"
 
+    def _remove_source(self, entry, src_mode, dst_mode, device_id):
+        """Видаляє джерело лише за підтвердженим md5. Кидає RuntimeError, якщо щось лишилося."""
+        src_root, dst_root = entry["src_path"], entry["dst_path"]
+
+        if src_mode == "pc" and entry["is_folder"] and entry["item"].get("is_link"):
+            os.rmdir(src_root)  # прибираємо лише саме посилання
+            return
+
+        def join(mode, root, rel):
+            return f"{root.rstrip('/')}/{rel}" if mode == "phone" else os.path.join(root, *rel.split("/"))
+
+        if entry["is_folder"]:
+            files = list(entry.get("rel_files", [])) + list(entry.get("rel_skipped", []))
+            pairs = [(join(src_mode, src_root, rel), join(dst_mode, dst_root, rel), size) for rel, size in files]
+        else:
+            pairs = [(src_root, dst_root, entry.get("verify_size", entry["expected_size"]))]
+
+        problems = remove_verified(
+            pairs, src_mode, dst_mode, device_id=device_id, journal=self.journal,
+            is_aborted_fn=lambda: self.abort_transfer,
+            src_root=src_root if entry["is_folder"] else None,
+        )
+        root_gone = True
+        if entry["is_folder"]:
+            root_gone = remove_empty_dirs(src_mode, src_root, entry.get("rel_dirs", []), device_id=device_id)
+
+        if problems:
+            path, reason = problems[0]
+            name = os.path.basename(path.rstrip("/"))
+            raise RuntimeError(f"Оригінал лишено ({len(problems)} ф.): «{name}»: {reason}")
+        if not root_gone:
+            raise RuntimeError("Оригінал лишено: у папці джерела є файли, яких не було у списку")
+
     def execute_transfer(
         self,
         items,
@@ -439,9 +475,18 @@ class TransferEngine:
                         is_dupe = True
 
                 if is_dupe:
-                    skipped_count += 1
+                    if not delete_source:
+                        skipped_count += 1
+                        continue
+                    work_queue.append({
+                        "item": item, "name": name, "is_folder": False,
+                        "src_path": src_path, "dst_path": dst_path,
+                        "expected_size": 0, "verify_size": item_size, "only_dupes": True,
+                    })
                     continue
 
+            only_dupes = False
+            rel_skipped = []
             rel_dirs = []
             rel_files = []
             if is_folder and not (src_mode == "phone" and dst_mode == "phone"):
@@ -500,10 +545,14 @@ class TransferEngine:
                         )
                     )
                     if dst_dir_exists:
-                        skipped_count += 1
-                        continue
+                        if not delete_source:
+                            skipped_count += 1
+                            continue
+                        only_dupes = True
 
                 expected_size = sum(sz for _, sz in rel_files)
+                copied = {rel for rel, _ in rel_files}
+                rel_skipped = [(rel, sz) for rel, sz in all_files if rel not in copied]
             elif is_folder:
                 expected_size = get_phone_path_size(src_path, is_dir=True, device_id=device_id)
             else:
@@ -524,6 +573,8 @@ class TransferEngine:
                 "dst_path": dst_path,
                 "rel_dirs": rel_dirs,
                 "rel_files": rel_files,
+                "rel_skipped": rel_skipped,
+                "only_dupes": only_dupes,
                 "expected_size": max(0, expected_size or 0),
             })
 
@@ -596,8 +647,13 @@ class TransferEngine:
             bytes_done_in_entry = 0
 
             try:
+                if entry.get("only_dupes"):
+                    self._remove_source(entry, src_mode, dst_mode, device_id)
+                    skipped_count += 1
+                    deleted_count += 1
+
                 # Сценарій 1: Телефон -> ПК (adb pull)
-                if src_mode == "phone" and dst_mode == "pc":
+                elif src_mode == "phone" and dst_mode == "pc":
                     if not is_folder:
                         ok, err_msg = self.pull_phone_file(
                             src_path,
@@ -607,20 +663,16 @@ class TransferEngine:
                             startupinfo=startupinfo,
                         )
                         if ok and delete_source:
-                            verified = os.path.exists(dst_path) and (
-                                expected_size == 0 or os.path.getsize(dst_path) == expected_size
-                            )
-                            if verified:
-                                r_del, _, _ = run_adb(["shell", f"rm -f {adb_quote(src_path)}"], device_id=device_id)
-                                if r_del == 0:
-                                    deleted_count += 1
+                            ok = False
+                            self._remove_source(entry, src_mode, dst_mode, device_id)
+                            deleted_count += 1
+                            ok = True
                     else:
                         os.makedirs(dst_path, exist_ok=True)
                         for rel_d in entry["rel_dirs"]:
                             if rel_d:
                                 os.makedirs(os.path.join(dst_path, *rel_d.split("/")), exist_ok=True)
 
-                        all_verified = True
                         for rel_f, f_size in entry["rel_files"]:
                             if self.abort_transfer:
                                 raise InterruptedError("Операцію скасовано")
@@ -636,21 +688,15 @@ class TransferEngine:
                                 startupinfo=startupinfo,
                             )
                             if not f_ok:
-                                all_verified = False
                                 raise RuntimeError(f"Файл «{rel_f}»: {f_err}")
                             report_progress(idx, disp_name, f_size, f_size, force=True)
                             bytes_done_before += f_size
                             bytes_done_in_entry += f_size
-                            if not (os.path.exists(l_file) and (f_size == 0 or os.path.getsize(l_file) == f_size)):
-                                all_verified = False
 
+                        if delete_source:
+                            self._remove_source(entry, src_mode, dst_mode, device_id)
+                            deleted_count += 1
                         ok = True
-                        if delete_source and all_verified and os.path.isdir(dst_path):
-                            r_del, _, _ = run_adb(
-                                ["shell", f"rm -rf {adb_quote(src_path)}"], device_id=device_id, timeout=60
-                            )
-                            if r_del == 0:
-                                deleted_count += 1
 
                 # Сценарій 2: ПК -> Телефон (adb push)
                 elif src_mode == "pc" and dst_mode == "phone":
@@ -663,12 +709,11 @@ class TransferEngine:
                             expected_size=expected_size,
                             startupinfo=startupinfo,
                         )
-                        if ok and delete_source and verify_phone_item(dst_path, False, expected_size, device_id):
-                            try:
-                                os.remove(src_path)
-                                deleted_count += 1
-                            except Exception:
-                                pass
+                        if ok and delete_source:
+                            ok = False
+                            self._remove_source(entry, src_mode, dst_mode, device_id)
+                            deleted_count += 1
+                            ok = True
                     else:
                         remote_dirs = [dst_path] + [f"{dst_path.rstrip('/')}/{rd}" for rd in entry["rel_dirs"] if rd]
                         ensure_phone_dirs(remote_dirs, device_id=device_id)
@@ -714,21 +759,8 @@ class TransferEngine:
                                 bytes_done_in_entry += f_size
 
                         if delete_source:
-                            verified = verify_phone_item(dst_path, True, 0, device_id)
-                            if verified and entry["rel_files"]:
-                                _, dst_files_after = collect_phone_folder_tree(dst_path, device_id=device_id)
-                                dst_map_after = dict(dst_files_after)
-                                for rel_f, f_size in entry["rel_files"]:
-                                    if rel_f not in dst_map_after or (f_size > 0 and dst_map_after[rel_f] != f_size):
-                                        verified = False
-                                        break
-                            if not verified:
-                                raise RuntimeError("Копію на телефоні не підтверджено, оригінал на ПК не видалено")
-                            try:
-                                shutil.rmtree(src_path)
-                                deleted_count += 1
-                            except Exception:
-                                pass
+                            self._remove_source(entry, src_mode, dst_mode, device_id)
+                            deleted_count += 1
                         ok = True
 
                 # Сценарій 3: Телефон -> Телефон (adb shell cp / mv)
@@ -812,6 +844,7 @@ class TransferEngine:
                             if not os.path.isdir(dst_path):
                                 os.remove(dst_path)
                         shutil.move(src_path, dst_path)
+                        self.journal.record("move", src_path, dst_path)
                         deleted_count += 1
                         ok = True
                     elif not is_folder:
@@ -823,10 +856,10 @@ class TransferEngine:
                             report_progress(idx, name, cur_pc_bytes, expected_size)
 
                         copy_pc_file_chunked(src_path, dst_path, on_chunk, is_aborted_fn=lambda: self.abort_transfer)
-                        ok = True
                         if delete_source:
-                            os.remove(src_path)
+                            self._remove_source(entry, src_mode, dst_mode, device_id)
                             deleted_count += 1
+                        ok = True
                     else:
                         os.makedirs(dst_path, exist_ok=True)
                         for rel_d in entry["rel_dirs"]:
@@ -854,13 +887,10 @@ class TransferEngine:
                             bytes_done_before += f_size
                             bytes_done_in_entry += f_size
 
-                        ok = True
                         if delete_source:
-                            if not item.get("is_link"):
-                                shutil.rmtree(src_path)
-                            else:
-                                os.remove(src_path)
+                            self._remove_source(entry, src_mode, dst_mode, device_id)
                             deleted_count += 1
+                        ok = True
 
             except InterruptedError:
                 pass

@@ -1,8 +1,12 @@
+import hashlib
 import os
+import shlex
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from journal import Journal
+from transfer import DummyLocalPane, TransferEngine
 from verify import remove_empty_dirs, remove_verified
 
 
@@ -104,6 +108,111 @@ class TestRemoveVerifiedOnPc(unittest.TestCase):
         self.assertFalse(remove_empty_dirs("pc", self._p("src"), ["", "empty", "sub"]))
         self.assertFalse(os.path.exists(self._p("src", "empty")))
         self.assertTrue(os.path.exists(self._p("src", "sub", "new")))
+
+
+class FakePhone:
+    """Мінімальна імітація shell-команд, які використовують переміщення та звірка"""
+
+    def __init__(self, files):
+        self.files = dict(files)
+        self.dirs = {"/sdcard/DCIM"}
+        self.broken_md5 = False
+        self.commands = []
+
+    def run(self, args, device_id=None, timeout=20, strip_output=False):
+        cmd = args[-1]
+        self.commands.append(cmd)
+        if cmd.startswith("find "):
+            root = shlex.split(cmd)[1].rstrip("/")
+            lines = [f"directory|4096|{root}/"]
+            lines += [f"regular file|{len(v)}|{k}" for k, v in self.files.items() if k.startswith(root + "/")]
+            return 0, "\n".join(lines) + "\n", ""
+        if cmd.startswith("md5sum "):
+            if self.broken_md5:
+                return 127, "", "md5sum: not found"
+            out = [f"{hashlib.md5(self.files[p]).hexdigest()}  {p}" for p in shlex.split(cmd)[1:] if p in self.files]
+            return 0, "\n".join(out) + "\n", ""
+        if cmd.startswith("for f in "):
+            paths = shlex.split(cmd[len("for f in "):cmd.index("; do ")])
+            for path in paths:
+                self.files.pop(path, None)
+            return 0, "\n".join(paths) + "\n", ""
+        if cmd.startswith("rmdir "):
+            for part in cmd.split("; "):
+                path = shlex.split(part)[1]
+                if not any(k.startswith(path + "/") for k in self.files):
+                    self.dirs.discard(path)
+            return 0, "", ""
+        if cmd.startswith("[ -e "):
+            path = shlex.split(cmd)[2]
+            return 0, "LEFT\n" if path in self.dirs else "GONE\n", ""
+        raise AssertionError(f"Неочікувана команда: {cmd}")
+
+
+class TestMoveFromPhone(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dst = self._tmp.name
+        self.phone = FakePhone({"/sdcard/DCIM/a.jpg": b"AAAA", "/sdcard/DCIM/b.jpg": b"BBBB"})
+        self.errors = []
+        self.on_pull = lambda remote: None
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _move(self, skip_dupes=False):
+        engine = TransferEngine()
+
+        def fake_pull(remote, local, progress_cb, device_id, startupinfo=None):
+            os.makedirs(os.path.dirname(local), exist_ok=True)
+            with open(local, "wb") as f:
+                f.write(self.phone.files[remote])
+            self.on_pull(remote)
+            return True, ""
+
+        with patch("adb_client.run_adb", self.phone.run), patch("verify.run_adb", self.phone.run), \
+             patch.object(engine, "pull_phone_file", side_effect=fake_pull):
+            return engine.execute_transfer(
+                [{"name": "DCIM", "is_dir": True, "is_link": False, "size": None}],
+                DummyLocalPane("/sdcard", mode="phone"), DummyLocalPane(self.dst, mode="pc"),
+                is_move=True, delete_source=True, skip_dupes=skip_dupes, device_id="FAKE",
+                on_error=lambda name, err: self.errors.append(err),
+            )
+
+    def test_verified_files_and_empty_folder_are_removed(self):
+        self.assertEqual(self._move(), (1, 0, 1))
+        self.assertEqual(self.phone.files, {})
+        self.assertNotIn("/sdcard/DCIM", self.phone.dirs)
+        self.assertFalse(any("rm -rf" in c for c in self.phone.commands))
+
+    def test_skipped_duplicate_with_other_content_is_kept(self):
+        _write(os.path.join(self.dst, "DCIM", "a.jpg"), b"XXXX")
+        self.assertEqual(self._move(skip_dupes=True), (0, 0, 0))
+        self.assertEqual(list(self.phone.files), ["/sdcard/DCIM/a.jpg"])
+        self.assertIn("вміст різний", self.errors[0])
+
+    def test_all_identical_duplicates_are_removed_without_copying(self):
+        _write(os.path.join(self.dst, "DCIM", "a.jpg"), b"AAAA")
+        _write(os.path.join(self.dst, "DCIM", "b.jpg"), b"BBBB")
+        self.assertEqual(self._move(skip_dupes=True), (0, 1, 1))
+        self.assertEqual(self.phone.files, {})
+
+    def test_md5_failure_keeps_everything(self):
+        self.phone.broken_md5 = True
+        self.assertEqual(self._move(), (0, 0, 0))
+        self.assertEqual(len(self.phone.files), 2)
+        self.assertEqual(len(self.errors), 1)
+
+    def test_file_that_appears_during_transfer_survives(self):
+        self.on_pull = lambda remote: self.phone.files.setdefault("/sdcard/DCIM/new.jpg", b"NEW!")
+        self.assertEqual(self._move(), (0, 0, 0))
+        self.assertEqual(list(self.phone.files), ["/sdcard/DCIM/new.jpg"])
+        self.assertEqual(len(self.errors), 1)
+
+    def test_really_empty_phone_folder_still_moves(self):
+        self.phone.files = {}
+        self.assertEqual(self._move(), (1, 0, 1))
+        self.assertNotIn("/sdcard/DCIM", self.phone.dirs)
 
 
 if __name__ == "__main__":

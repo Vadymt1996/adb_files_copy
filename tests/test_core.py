@@ -334,22 +334,6 @@ class TestPhoneListingFailureNeverDeletes(unittest.TestCase):
                     self.assertEqual(removals, [])
                     self.assertEqual(len(errors), 1)
 
-    def test_really_empty_phone_folder_still_moves(self):
-        def empty(cmd):
-            return MagicMock(returncode=0, stdout=self.ROOT_ONLY, stderr="")
-
-        with tempfile.TemporaryDirectory() as dst:
-            result, removals, errors = self._transfer(
-                empty,
-                DummyLocalPane("/sdcard", mode="phone"),
-                DummyLocalPane(dst, mode="pc"),
-                "DCIM",
-                True,
-            )
-            self.assertEqual(result, (1, 0, 1))
-            self.assertEqual(removals, ["rm -rf '/sdcard/DCIM'"])
-            self.assertEqual(errors, [])
-
     def test_pc_folder_is_kept_when_push_cannot_be_verified(self):
         with tempfile.TemporaryDirectory() as src:
             album = os.path.join(src, "Album")
