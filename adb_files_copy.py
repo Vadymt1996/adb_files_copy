@@ -1628,7 +1628,15 @@ class ADBFileBrowserApp:
                         shell32.DragQueryPoint(hDrop, ctypes.byref(pt))
                         shell32.DragFinish(hDrop)
 
-                        self.safe_after(0, self.handle_external_dropped_files, dropped_paths, pt.x, pt.y)
+                        # Тут не можна викликати tkinter: процедура вікна працює всередині циклу подій Tcl,
+                        # і виклик обнуляє збережений стан потоку Python, тож наступний колбек Tk валить
+                        # інтерпретатор (Fatal Python error: PyEval_RestoreThread). З іншого потоку
+                        # tkinter сам передає виклик у головний цикл, як для решти фонових задач.
+                        threading.Thread(
+                            target=self.safe_after,
+                            args=(0, self.handle_external_dropped_files, dropped_paths, pt.x, pt.y),
+                            daemon=True,
+                        ).start()
                         return 0
                     except Exception:
                         pass

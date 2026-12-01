@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import tkinter as tk
 import unittest
@@ -451,6 +452,67 @@ class TestUiLogicHeadless(unittest.TestCase):
                 self.assertEqual(navigated[-1], "/sdcard/Download")
             finally:
                 dlg.on_close()
+
+
+# Окремий процес: помилка з GIL валить увесь інтерпретатор, а не лише тест.
+DROP_SCRIPT = r'''
+import ctypes, sys, threading, time, tkinter as tk
+from ctypes import wintypes
+from unittest.mock import patch
+import adb_files_copy
+
+class DROPFILES(ctypes.Structure):
+    _fields_ = [("pFiles", wintypes.DWORD), ("pt", wintypes.POINT),
+                ("fNC", wintypes.BOOL), ("fWide", wintypes.BOOL)]
+
+k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+k32.GlobalAlloc.restype = k32.GlobalLock.restype = ctypes.c_void_p
+k32.GlobalLock.argtypes = k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+def make_hdrop(path):
+    names = (path + "\0\0").encode("utf-16-le")
+    head = DROPFILES(ctypes.sizeof(DROPFILES), wintypes.POINT(10, 10), False, True)
+    handle = k32.GlobalAlloc(0x0042, ctypes.sizeof(head) + len(names))
+    ptr = k32.GlobalLock(handle)
+    ctypes.memmove(ptr, ctypes.byref(head), ctypes.sizeof(head))
+    ctypes.memmove(ptr + ctypes.sizeof(head), names, len(names))
+    k32.GlobalUnlock(handle)
+    return handle
+
+root = tk.Tk()
+root.withdraw()
+with patch("adb_files_copy.ADBFileBrowserApp.adb_monitor_loop", lambda self: None):
+    app = adb_files_copy.ADBFileBrowserApp(root)
+received = []
+
+def on_drop(paths, x, y):
+    received.append(paths)
+    root.after(100, app.on_closing)
+
+app.handle_external_dropped_files = on_drop
+
+def post(hwnd):
+    time.sleep(0.5)
+    u32.PostMessageW(hwnd, adb_files_copy.WM_DROPFILES, make_hdrop(r"C:\dropped.txt"), 0)
+
+root.after(300, lambda: threading.Thread(target=post, args=(root.winfo_id(),), daemon=True).start())
+root.after(8000, app.on_closing)
+root.mainloop()
+print("received", received)
+'''
+
+
+@unittest.skipUnless(os.name == "nt", "перетягування з Провідника є лише на Windows")
+class TestWindowsDrop(unittest.TestCase):
+    def test_explorer_drop_does_not_crash_interpreter(self):
+        project = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        res = subprocess.run(
+            [sys.executable, "-c", DROP_SCRIPT], cwd=project,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr[-800:])
+        self.assertIn("received [['C:\\\\dropped.txt']]", res.stdout)
 
 
 if __name__ == "__main__":
