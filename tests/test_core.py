@@ -255,6 +255,7 @@ class TestTransferAndDataSafety(unittest.TestCase):
             target = os.path.join(tmpdir, "Кирилична Назва Файлу.mp4")
 
             def fake_popen(cmd, poll_fn, prog_cb, poll_interval=0.12, cwd=None, startupinfo=None):
+                self.assertIn("-a", cmd)
                 tmp_name = cmd[-1]
                 # Переконуємось, що adb.exe отримує суто ASCII тимчасове ім'я
                 self.assertTrue(tmp_name.isascii())

@@ -300,7 +300,7 @@ class TransferEngine:
                 max_seen = sz
             return max_seen
 
-        cmd = ["adb", "-s", str(device_id), "pull", remote_file, tmp_name]
+        cmd = ["adb", "-s", str(device_id), "pull", "-a", remote_file, tmp_name]
         try:
             rc, out, err = self.run_adb_popen_with_progress(
                 cmd, poll_tmp, progress_cb, poll_interval=0.12, cwd=parent_dir, startupinfo=startupinfo
@@ -429,7 +429,11 @@ class TransferEngine:
             if self.abort_transfer:
                 raise InterruptedError("Операцію скасовано")
             q_src, q_dst = adb_quote(src), adb_quote(dst)
-            run_adb(["shell", f"[ -e {q_dst} ] || [ -L {q_dst} ] || cp {q_src} {q_dst}"], device_id=device_id, timeout=600)
+            cp_cmd = (
+                f"[ -e {q_dst} ] || [ -L {q_dst} ] || "
+                f"cp --preserve=timestamps {q_src} {q_dst} 2>/dev/null || cp {q_src} {q_dst}"
+            )
+            run_adb(["shell", cp_cmd], device_id=device_id, timeout=600)
 
     def execute_transfer(
         self,
@@ -826,7 +830,8 @@ class TransferEngine:
                         q_dst = adb_quote(f"{dst_dir.rstrip('/')}/")
                         poll_int_phone = 1.0 if ":" in dev_str else 0.5
                         flag = "-rf" if is_folder else "-f"
-                        cmd = ["adb", "-s", dev_str, "shell", f"cp {flag} {q_src} {q_dst}"]
+                        cp_shell = f"cp --preserve=timestamps {flag} {q_src} {q_dst} 2>/dev/null || cp {flag} {q_src} {q_dst}"
+                        cmd = ["adb", "-s", dev_str, "shell", cp_shell]
                         max_seen = 0
                         use_cp_poll = is_folder or expected_size >= 4 * 1024 * 1024
 
