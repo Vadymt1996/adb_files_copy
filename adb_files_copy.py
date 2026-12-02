@@ -10,11 +10,14 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from adb_client import (
+    DATE_FILTER_OPTIONS,
     FILE_CATEGORIES,
     adb_quote,
+    extract_entry_mtime,
     format_size,
     get_file_icon,
     get_phone_path_size,
+    matches_date_filter,
     parse_ls_la,
     run_adb,
     sort_entries,
@@ -113,6 +116,7 @@ class FilePane:
         self.filter_var = tk.StringVar(value="")
         self.filter_var.trace_add("write", lambda *args: self.render_file_tree())
         self.type_filter_var = tk.StringVar(value="🌐 Всі типи")
+        self.date_filter_var = tk.StringVar(value=DATE_FILTER_OPTIONS[0])
         self.sort_mode_var = tk.StringVar(value=SORT_MODE_LABELS["name"])
         self.show_folders_var = tk.BooleanVar(value=True)
 
@@ -208,11 +212,23 @@ class FilePane:
             textvariable=self.type_filter_var,
             values=list(FILE_CATEGORIES.keys()),
             state="readonly",
-            width=14,
+            width=13,
             font=("Arial", 8)
         )
-        self.type_combobox.pack(side="left", padx=(0, 6))
+        self.type_combobox.pack(side="left", padx=(0, 4))
         self.type_combobox.bind("<<ComboboxSelected>>", lambda e: (self.activate(), self.render_file_tree()))
+
+        tk.Label(self.filter_top_row, text="Час:", font=("Arial", 8, "bold"), bg="#F5F5F5").pack(side="left", padx=(2, 2))
+        self.date_combobox = ttk.Combobox(
+            self.filter_top_row,
+            textvariable=self.date_filter_var,
+            values=DATE_FILTER_OPTIONS,
+            state="readonly",
+            width=15,
+            font=("Arial", 8)
+        )
+        self.date_combobox.pack(side="left", padx=(0, 4))
+        self.date_combobox.bind("<<ComboboxSelected>>", lambda e: (self.activate(), self.render_file_tree()))
 
         self.btn_sort_dir = tk.Button(
             self.filter_top_row,
@@ -586,6 +602,7 @@ class FilePane:
         self.activate()
         self.filter_var.set("")
         self.type_filter_var.set("🌐 Всі типи")
+        self.date_filter_var.set(DATE_FILTER_OPTIONS[0])
         self.show_folders_var.set(True)
         self.render_file_tree()
 
@@ -605,6 +622,9 @@ class FilePane:
         filter_query = self.filter_var.get().strip().lower()
         selected_category = self.type_filter_var.get()
         allowed_exts = FILE_CATEGORIES.get(selected_category, None)
+        selected_date_filter = self.date_filter_var.get()
+        date_filter_active = bool(selected_date_filter and selected_date_filter != DATE_FILTER_OPTIONS[0])
+        now_dt = datetime.now()
         show_folders = self.show_folders_var.get()
 
         try:
@@ -711,14 +731,18 @@ class FilePane:
                 elif current_tab == 2 and sync_status != exists_label:
                     continue
 
-            # Фільтрація за типом
+            # Фільтрація за типом та періодом дати зміни
             if is_dir or is_link:
-                if not show_folders and allowed_exts is not None:
+                if not show_folders:
                     continue
             else:
                 if allowed_exts is not None:
                     ext = os.path.splitext(name)[1].lower()
                     if ext not in allowed_exts:
+                        continue
+                if date_filter_active:
+                    item_mtime = extract_entry_mtime(item, now_dt=now_dt)
+                    if not matches_date_filter(item_mtime, selected_date_filter, now_dt=now_dt):
                         continue
 
             # Фільтрація за текстом
@@ -746,7 +770,13 @@ class FilePane:
         else:
             info_text = f"Папок: {total_folders} | Файлів: {total_files} ({format_size(total_bytes)})"
 
-        if filter_query or selected_category != "🌐 Всі типи" or current_tab != 0:
+        if (
+            filter_query
+            or selected_category != "🌐 Всі типи"
+            or date_filter_active
+            or not show_folders
+            or current_tab != 0
+        ):
             info_text += f" | Показано: {displayed_count}"
 
         self.info_status_label.config(text=info_text)

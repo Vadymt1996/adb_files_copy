@@ -55,6 +55,16 @@ FILE_CATEGORIES = {
     ],
 }
 
+DATE_FILTER_OPTIONS = [
+    "📅 Усі дати",
+    "📅 Сьогодні",
+    "📅 Вчора",
+    "📅 Останні 7 днів",
+    "📅 Останні 30 днів",
+    "📅 Цього року",
+    "📅 Старіші за 6 міс.",
+]
+
 _EXT_TO_ANALYZER_CATEGORY = {}
 for _ui_cat, _short_cat in (
     ("🎬 Відео", "Відео"),
@@ -267,6 +277,33 @@ def extract_entry_mtime(item: dict, now_dt: datetime | None = None):
         ts, _ = parse_ls_datetime(parts[0], parts[1], now_dt=now_dt)
         return ts
     return None
+
+
+def matches_date_filter(mtime: float | None, filter_label: str, now_dt: datetime | None = None) -> bool:
+    """Перевіряє, чи потрапляє числовий час зміни (epoch mtime) у вибраний період фільтра."""
+    if not filter_label or filter_label == DATE_FILTER_OPTIONS[0]:
+        return True
+    if mtime is None:
+        return False
+
+    ref = now_dt if now_dt is not None else datetime.now()
+    today_start = datetime(ref.year, ref.month, ref.day, tzinfo=ref.tzinfo)
+
+    if filter_label == "📅 Сьогодні":
+        return mtime >= today_start.timestamp()
+    if filter_label == "📅 Вчора":
+        yesterday_start = today_start - timedelta(days=1)
+        return yesterday_start.timestamp() <= mtime < today_start.timestamp()
+    if filter_label == "📅 Останні 7 днів":
+        return mtime >= (ref - timedelta(days=7)).timestamp()
+    if filter_label == "📅 Останні 30 днів":
+        return mtime >= (ref - timedelta(days=30)).timestamp()
+    if filter_label == "📅 Цього року":
+        year_start = datetime(ref.year, 1, 1, tzinfo=ref.tzinfo)
+        return mtime >= year_start.timestamp()
+    if filter_label == "📅 Старіші за 6 міс.":
+        return mtime < (ref - timedelta(days=182)).timestamp()
+    return True
 
 
 def sort_entries(entries: list, sort_column: str = "name", sort_reverse: bool = False) -> list:
