@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+from datetime import datetime, timedelta, timezone
 
 GLOBAL_ADB_COMMANDS = {
     "devices",
@@ -12,17 +13,23 @@ GLOBAL_ADB_COMMANDS = {
     "version",
 }
 
-# Регулярний вираз для парсингу стандартного виводу adb shell ls -la
+# Регулярний вираз для парсингу виводу adb shell ls -la (включно з --full-time)
 LS_REGEX = re.compile(
-    r'^([bcdlps-])([rwxstST-]{9}\+?)\s+'          # 1: тип, 2: права
-    r'(?:\d+\s+)?'                                # необов'язкова к-ть посилань
-    r'(\S+)\s+'                                   # 3: власник
-    r'(\S+)\s+'                                   # 4: група
-    r'(\d+)\s+'                                   # 5: розмір у байтах
-    r'([A-Za-z]{3}\s+\d+|\d{4}-\d{2}-\d{2})\s+'  # 6: дата ч.1
-    r'(\d{2}:\d{2}|\d{4})\s+'                     # 7: час або рік
-    r'(.+)$'                                      # 8: назва
+    r'^([bcdlps-])([rwxstST-]{9}\+?)\s+'                              # 1: тип, 2: права
+    r'(?:\d+\s+)?'                                                    # необов'язкова к-ть посилань
+    r'(\S+)\s+'                                                       # 3: власник
+    r'(\S+)\s+'                                                       # 4: група
+    r'(\d+)\s+'                                                       # 5: розмір у байтах
+    r'([A-Za-z]{3}\s+\d+|\d{4}-\d{2}-\d{2})\s+'                       # 6: дата ч.1
+    r'(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s+[+-]\d{4})?|\d{4})\s+'   # 7: час (з сек/зоною) або рік
+    r'(.+)$'                                                          # 8: назва
 )
+
+_MONTHS_EN = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_NAT_SPLIT_RE = re.compile(r"(\d+)")
 
 # Єдиний реєстр категорій та розширень файлів для всіх модулів проєкту
 FILE_CATEGORIES = {
@@ -177,8 +184,153 @@ def execute_adb_command(cmd_args, device_id=None, timeout=20):
     return run_adb(cmd_args, device_id=device_id, timeout=timeout, strip_output=True)
 
 
-def parse_ls_la(stdout: str) -> list:
-    """Чиста функція парсингу виводу `adb shell ls -la` у список словників"""
+def natural_sort_key(text: str) -> tuple:
+    """Ключ природного ('людського') сортування: 'photo_2.jpg' іде перед 'photo_10.jpg'."""
+    lowered = text.lower()
+    parts = _NAT_SPLIT_RE.split(lowered)
+    return (tuple(int(p) if i % 2 == 1 else p for i, p in enumerate(parts)), lowered)
+
+
+def parse_ls_datetime(date_part: str, time_part: str, now_dt: datetime | None = None):
+    """Перетворює частини дати/часу з `ls -la` (або `--full-time`) у (mtime_float | None, display_str)."""
+    d_clean = date_part.strip()
+    t_clean = time_part.strip()
+
+    # 1. Сучасний формат YYYY-MM-DD + HH:MM[:SS[.fffffffff] [+HHMM]]
+    if len(d_clean) == 10 and d_clean[4] == "-" and d_clean[7] == "-":
+        try:
+            year = int(d_clean[0:4])
+            month = int(d_clean[5:7])
+            day = int(d_clean[8:10])
+            t_tokens = t_clean.split()
+            hms = t_tokens[0]
+            tz_str = t_tokens[1] if len(t_tokens) > 1 else None
+
+            hour = int(hms[0:2])
+            minute = int(hms[3:5])
+            sec = 0
+            micro = 0
+            if len(hms) >= 8 and hms[5] == ":":
+                sec_part = hms[6:]
+                if "." in sec_part:
+                    s_str, frac_str = sec_part.split(".", 1)
+                    sec = int(s_str)
+                    micro = int((frac_str + "000000")[:6])
+                else:
+                    sec = int(sec_part)
+
+            tzinfo = None
+            if tz_str and len(tz_str) == 5 and tz_str[0] in "+-":
+                sign = 1 if tz_str[0] == "+" else -1
+                tz_h = int(tz_str[1:3])
+                tz_m = int(tz_str[3:5])
+                tzinfo = timezone(timedelta(minutes=sign * (tz_h * 60 + tz_m)))
+
+            dt = datetime(year, month, day, hour, minute, sec, micro, tzinfo=tzinfo)
+            return dt.timestamp(), f"{d_clean} {hms[:5]}"
+        except ValueError:
+            return None, f"{d_clean} {t_clean}"
+
+    # 2. Класичний англомовний формат місяця: 'Nov  9' + '08:30' або 'Jan 15' + '2024'
+    d_parts = d_clean.split()
+    if len(d_parts) == 2 and d_parts[0].lower() in _MONTHS_EN:
+        try:
+            mon = _MONTHS_EN[d_parts[0].lower()]
+            day = int(d_parts[1])
+            display = f"{date_part} {time_part}"
+            if ":" in t_clean:
+                hh, mm = t_clean.split(":", 1)
+                ref = now_dt or datetime.now()
+                dt = datetime(ref.year, mon, day, int(hh), int(mm))
+                if (dt - ref).total_seconds() > 2 * 86400:
+                    dt = datetime(ref.year - 1, mon, day, int(hh), int(mm))
+                return dt.timestamp(), display
+            year = int(t_clean)
+            dt = datetime(year, mon, day, 0, 0)
+            return dt.timestamp(), display
+        except ValueError:
+            pass
+
+    return None, f"{date_part} {time_part}"
+
+
+def extract_entry_mtime(item: dict, now_dt: datetime | None = None):
+    """Повертає числовий mtime елемента (або парсить його з рядка 'date', якщо mtime ще не заданий)."""
+    mtime = item.get("mtime")
+    if mtime is not None:
+        return float(mtime)
+    date_str = (item.get("date") or "").strip()
+    if not date_str:
+        return None
+    parts = date_str.rsplit(" ", 1)
+    if len(parts) == 2:
+        ts, _ = parse_ls_datetime(parts[0], parts[1], now_dt=now_dt)
+        return ts
+    return None
+
+
+def sort_entries(entries: list, sort_column: str = "name", sort_reverse: bool = False) -> list:
+    """Сортує записи панелі (папки завжди зверху; підтримує name, ext, size, date, status, num)."""
+    indexed_folders = [(i, it) for i, it in enumerate(entries) if it["is_dir"] or it["is_link"]]
+    indexed_files = [(i, it) for i, it in enumerate(entries) if not (it["is_dir"] or it["is_link"])]
+
+    def _sort_group(group, is_folder_group: bool):
+        if sort_column == "num":
+            group.sort(key=lambda pair: pair[0], reverse=sort_reverse)
+            return [it for _, it in group]
+
+        if sort_column == "name":
+            group.sort(key=lambda pair: natural_sort_key(pair[1]["name"]), reverse=sort_reverse)
+            return [it for _, it in group]
+
+        if sort_column == "ext":
+            if is_folder_group:
+                group.sort(key=lambda pair: natural_sort_key(pair[1]["name"]), reverse=sort_reverse)
+            else:
+                group.sort(
+                    key=lambda pair: (
+                        os.path.splitext(pair[1]["name"])[1].lower(),
+                        natural_sort_key(pair[1]["name"]),
+                    ),
+                    reverse=sort_reverse,
+                )
+            return [it for _, it in group]
+
+        if sort_column == "size":
+            with_val = [(i, it, it["size"]) for i, it in group if it.get("size") is not None]
+            without_val = [(i, it) for i, it in group if it.get("size") is None]
+            with_val.sort(key=lambda t: (t[2], natural_sort_key(t[1]["name"])), reverse=sort_reverse)
+            without_val.sort(key=lambda pair: natural_sort_key(pair[1]["name"]))
+            return [it for _, it, _ in with_val] + [it for _, it in without_val]
+
+        if sort_column == "date":
+            with_ts = []
+            without_ts = []
+            for i, it in group:
+                ts = extract_entry_mtime(it)
+                if ts is not None:
+                    with_ts.append((i, it, ts))
+                else:
+                    without_ts.append((i, it))
+            with_ts.sort(key=lambda t: (t[2], natural_sort_key(t[1]["name"])), reverse=sort_reverse)
+            without_ts.sort(key=lambda pair: natural_sort_key(pair[1]["name"]))
+            return [it for _, it, _ in with_ts] + [it for _, it in without_ts]
+
+        if sort_column == "status":
+            group.sort(
+                key=lambda pair: (pair[1].get("sync_status", ""), natural_sort_key(pair[1]["name"])),
+                reverse=sort_reverse,
+            )
+            return [it for _, it in group]
+
+        group.sort(key=lambda pair: natural_sort_key(pair[1]["name"]), reverse=sort_reverse)
+        return [it for _, it in group]
+
+    return _sort_group(indexed_folders, True) + _sort_group(indexed_files, False)
+
+
+def parse_ls_la(stdout: str, now_dt: datetime | None = None) -> list:
+    """Чиста функція парсингу виводу `adb shell ls -la` (або `--full-time`) у список словників"""
     entries = []
     for line in stdout.splitlines():
         line_str = line.strip()
@@ -189,7 +341,7 @@ def parse_ls_la(stdout: str) -> list:
         if match:
             ftype = match.group(1)
             size = int(match.group(5))
-            date_str = f"{match.group(6)} {match.group(7)}"
+            mtime, date_str = parse_ls_datetime(match.group(6), match.group(7), now_dt=now_dt)
             full_name = match.group(8)
 
             is_dir = ftype == "d"
@@ -211,6 +363,7 @@ def parse_ls_la(stdout: str) -> list:
                 "link_target": link_target.strip(),
                 "size": size if not is_dir else None,
                 "date": date_str,
+                "mtime": mtime,
                 "raw_type": ftype,
             })
         else:
@@ -224,13 +377,15 @@ def parse_ls_la(stdout: str) -> list:
                     name, _ = name.split(" -> ", 1)
                 name = os.path.basename(name.strip().rstrip("/"))
                 if name and name not in (".", ".."):
+                    mtime, date_str = parse_ls_datetime(parts[5], parts[6], now_dt=now_dt)
                     entries.append({
                         "name": name,
                         "is_dir": is_dir,
                         "is_link": is_link,
                         "link_target": "",
                         "size": None,
-                        "date": f"{parts[5]} {parts[6]}",
+                        "date": date_str,
+                        "mtime": mtime,
                         "raw_type": ftype,
                     })
     return entries

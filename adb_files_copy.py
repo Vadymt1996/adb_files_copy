@@ -17,6 +17,7 @@ from adb_client import (
     get_phone_path_size,
     parse_ls_la,
     run_adb,
+    sort_entries,
 )
 from journal import Journal
 from space_analyzer import SpaceAnalyzerDialog
@@ -73,6 +74,16 @@ else:
 
 _UNSET = object()
 
+SORT_MODE_LABELS = {
+    "name": "Назва",
+    "ext": "Тип (розш.)",
+    "date": "Дата зміни",
+    "size": "Розмір",
+    "status": "Статус",
+}
+LABEL_TO_SORT_MODE = {v: k for k, v in SORT_MODE_LABELS.items()}
+DESCENDING_BY_DEFAULT_COLS = {"date", "size"}
+
 
 def get_windows_drives():
     """Повертає список доступних локальних дисків на Windows"""
@@ -102,6 +113,7 @@ class FilePane:
         self.filter_var = tk.StringVar(value="")
         self.filter_var.trace_add("write", lambda *args: self.render_file_tree())
         self.type_filter_var = tk.StringVar(value="🌐 Всі типи")
+        self.sort_mode_var = tk.StringVar(value=SORT_MODE_LABELS["name"])
         self.show_folders_var = tk.BooleanVar(value=True)
 
         # Стан внутрішнього перетягування (Drag & Drop)
@@ -183,38 +195,67 @@ class FilePane:
         tk.Button(nav_frame, text="Перейти", font=("Arial", 8), command=lambda: self.navigate_to(self.path_var.get())).pack(side="left", padx=(0, 3))
         tk.Button(nav_frame, text="🔄", font=("Arial", 8), width=3, command=self.refresh).pack(side="left")
 
-        # 4. Панель фільтрів (Тип файлів + Пошук + Папки + Скинути)
-        filter_bar = tk.Frame(self.frame, bg="#F5F5F5", bd=1, relief="groove")
-        filter_bar.pack(fill="x", padx=4, pady=2)
+        # 4. Панель фільтрів і сортування (дворядкова компактна панель як у Провіднику)
+        self.filter_bar = tk.Frame(self.frame, bg="#F5F5F5", bd=1, relief="groove")
+        self.filter_bar.pack(fill="x", padx=4, pady=2)
 
-        tk.Label(filter_bar, text="Тип:", font=("Arial", 8, "bold"), bg="#F5F5F5").pack(side="left", padx=(4, 2), pady=2)
+        self.filter_top_row = tk.Frame(self.filter_bar, bg="#F5F5F5")
+        self.filter_top_row.pack(fill="x", padx=2, pady=(2, 1))
+
+        tk.Label(self.filter_top_row, text="Тип:", font=("Arial", 8, "bold"), bg="#F5F5F5").pack(side="left", padx=(2, 2))
         self.type_combobox = ttk.Combobox(
-            filter_bar,
+            self.filter_top_row,
             textvariable=self.type_filter_var,
             values=list(FILE_CATEGORIES.keys()),
             state="readonly",
             width=14,
             font=("Arial", 8)
         )
-        self.type_combobox.pack(side="left", padx=(0, 6), pady=2)
+        self.type_combobox.pack(side="left", padx=(0, 6))
         self.type_combobox.bind("<<ComboboxSelected>>", lambda e: (self.activate(), self.render_file_tree()))
 
-        tk.Label(filter_bar, text="🔍", font=("Arial", 8), bg="#F5F5F5").pack(side="left", padx=(0, 2), pady=2)
-        self.filter_entry = tk.Entry(filter_bar, textvariable=self.filter_var, font=("Arial", 8), width=12)
-        self.filter_entry.pack(side="left", fill="x", expand=True, padx=(0, 4), pady=2)
+        self.btn_sort_dir = tk.Button(
+            self.filter_top_row,
+            text="▲",
+            font=("Arial", 8, "bold"),
+            width=2,
+            padx=2,
+            pady=0,
+            command=self.toggle_sort_direction
+        )
+        self.btn_sort_dir.pack(side="right", padx=(2, 2))
+
+        self.sort_combobox = ttk.Combobox(
+            self.filter_top_row,
+            textvariable=self.sort_mode_var,
+            values=list(SORT_MODE_LABELS.values()),
+            state="readonly",
+            width=11,
+            font=("Arial", 8)
+        )
+        self.sort_combobox.pack(side="right", padx=(0, 2))
+        self.sort_combobox.bind("<<ComboboxSelected>>", self._on_sort_combobox_selected)
+        tk.Label(self.filter_top_row, text="Сорт.:", font=("Arial", 8, "bold"), bg="#F5F5F5").pack(side="right", padx=(4, 2))
+
+        self.filter_bottom_row = tk.Frame(self.filter_bar, bg="#F5F5F5")
+        self.filter_bottom_row.pack(fill="x", padx=2, pady=(1, 2))
+
+        tk.Label(self.filter_bottom_row, text="🔍", font=("Arial", 8), bg="#F5F5F5").pack(side="left", padx=(2, 2))
+        self.filter_entry = tk.Entry(self.filter_bottom_row, textvariable=self.filter_var, font=("Arial", 8), width=12)
+        self.filter_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.filter_entry.bind("<FocusIn>", lambda e: self.activate())
 
+        tk.Button(self.filter_bottom_row, text="✖", font=("Arial", 8), padx=3, pady=0, command=self.reset_filters).pack(side="right", padx=2)
+
         self.check_show_folders = tk.Checkbutton(
-            filter_bar,
+            self.filter_bottom_row,
             text="Папки",
             variable=self.show_folders_var,
             command=lambda: (self.activate(), self.render_file_tree()),
             bg="#F5F5F5",
             font=("Arial", 8)
         )
-        self.check_show_folders.pack(side="left", padx=(0, 2), pady=2)
-
-        tk.Button(filter_bar, text="✖", font=("Arial", 8), padx=3, pady=0, command=self.reset_filters).pack(side="right", padx=3, pady=2)
+        self.check_show_folders.pack(side="right", padx=(0, 2))
 
         # 5. Вкладки (Всі / Не скопійовані / До видалення)
         self.notebook = ttk.Notebook(self.frame)
@@ -237,15 +278,15 @@ class FilePane:
         self.tree = ttk.Treeview(self.tree_frame, columns=columns, show="headings", selectmode="extended")
 
         self.tree.heading("num", text="№", command=lambda: self.sort_by("num"))
-        self.tree.heading("name", text="Назва", command=lambda: self.sort_by("name"))
+        self.tree.heading("name", text="Назва ▲", command=lambda: self.sort_by("name"))
         self.tree.heading("size", text="Розмір", command=lambda: self.sort_by("size"))
-        self.tree.heading("date", text="Дата", command=lambda: self.sort_by("date"))
+        self.tree.heading("date", text="Дата зміни", command=lambda: self.sort_by("date"))
         self.tree.heading("status", text="Статус", command=lambda: self.sort_by("status"))
 
         self.tree.column("num", width=36, minwidth=30, anchor="center", stretch=False)
-        self.tree.column("name", width=220, minwidth=120, anchor="w", stretch=True)
-        self.tree.column("size", width=78, minwidth=60, anchor="e", stretch=False)
-        self.tree.column("date", width=112, minwidth=85, anchor="center", stretch=False)
+        self.tree.column("name", width=210, minwidth=120, anchor="w", stretch=True)
+        self.tree.column("size", width=82, minwidth=64, anchor="e", stretch=False)
+        self.tree.column("date", width=124, minwidth=105, anchor="center", stretch=False)
         self.tree.column("status", width=92, minwidth=75, anchor="center", stretch=False)
 
         scrollbar_y = ttk.Scrollbar(self.tree_frame, orient="vertical", command=self.tree.yview)
@@ -282,6 +323,14 @@ class FilePane:
         self.context_menu.add_command(label="📁 Нова папка (F7)", command=lambda: (self.activate(), self.app.create_new_folder()))
         self.context_menu.add_command(label="✏️ Перейменувати (F2)", command=lambda: (self.activate(), self.app.rename_selected()))
         self.context_menu.add_command(label="🗑️ Видалити (F8 / Del)", command=lambda: (self.activate(), self.app.confirm_delete_selected()))
+        self.context_menu.add_separator()
+        self.sort_submenu = tk.Menu(self.context_menu, tearoff=0)
+        self.sort_submenu.add_command(label="За назвою (Ctrl+F3)", command=lambda: self.sort_by("name"))
+        self.sort_submenu.add_command(label="За типом / розширенням (Ctrl+F4)", command=lambda: self.sort_by("ext"))
+        self.sort_submenu.add_command(label="За датою зміни (Ctrl+F5)", command=lambda: self.sort_by("date"))
+        self.sort_submenu.add_command(label="За розміром (Ctrl+F6)", command=lambda: self.sort_by("size"))
+        self.sort_submenu.add_command(label="За статусом", command=lambda: self.sort_by("status"))
+        self.context_menu.add_cascade(label="↕️ Сортувати", menu=self.sort_submenu)
         self.context_menu.add_separator()
         self.context_menu.add_command(label="☑ Вибрати всі", command=self.select_all_items)
         self.context_menu.add_command(label="✨ Вибрати тільки нові", command=self.select_only_new_items)
@@ -455,14 +504,16 @@ class FilePane:
                         is_link = entry.is_symlink()
                         stat_info = entry.stat(follow_symlinks=False)
                         size = None if is_dir else stat_info.st_size
-                        mtime = datetime.fromtimestamp(stat_info.st_mtime).strftime("%Y-%m-%d %H:%M")
+                        mtime_ts = stat_info.st_mtime
+                        mtime_str = datetime.fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M")
                         entries.append({
                             "name": entry.name,
                             "is_dir": is_dir,
                             "is_link": is_link,
                             "link_target": "",
                             "size": size,
-                            "date": mtime,
+                            "date": mtime_str,
+                            "mtime": mtime_ts,
                             "raw_type": "d" if is_dir else "-"
                         })
                     except OSError:
@@ -479,7 +530,7 @@ class FilePane:
     def _fetch_phone_directory(self, path, req_id=None, device_id=None):
         quoted_path = adb_quote(path)
         ret, stdout, stderr = self.app.execute_adb(
-            ["shell", f"cd {quoted_path} && ls -la"],
+            ["shell", f"cd {quoted_path} && (ls -la --full-time 2>/dev/null || ls -la)"],
             device_id=device_id,
             timeout=20
         )
@@ -629,25 +680,8 @@ class FilePane:
         except Exception:
             pass
 
-        def item_sort_val(idx_and_item):
-            idx, item = idx_and_item
-            if self.sort_column == "num":
-                return idx
-            elif self.sort_column == "name":
-                return item["name"].lower()
-            elif self.sort_column == "size":
-                return item["size"] if item["size"] is not None else -1
-            elif self.sort_column == "date":
-                return item["date"]
-            elif self.sort_column == "status":
-                return item.get("sync_status", "")
-            return item["name"].lower()
-
-        indexed_folders = [(i, it) for i, it in enumerate(self.files_cache) if it["is_dir"] or it["is_link"]]
-        indexed_files = [(i, it) for i, it in enumerate(self.files_cache) if not (it["is_dir"] or it["is_link"])]
-        indexed_folders.sort(key=item_sort_val, reverse=self.sort_reverse)
-        indexed_files.sort(key=item_sort_val, reverse=self.sort_reverse)
-        sorted_files = [it for _, it in indexed_folders] + [it for _, it in indexed_files]
+        sorted_files = sort_entries(self.files_cache, self.sort_column, self.sort_reverse)
+        self._update_sort_headings()
 
         displayed_count = 0
         total_folders = 0
@@ -718,13 +752,48 @@ class FilePane:
         self.info_status_label.config(text=info_text)
         self.on_selection_changed()
 
+    def _update_sort_headings(self):
+        arrow = "▼" if self.sort_reverse else "▲"
+        base_titles = {
+            "num": "№",
+            "name": "Назва",
+            "size": "Розмір",
+            "date": "Дата зміни",
+            "status": "Статус",
+        }
+        for col, title in base_titles.items():
+            if col == "name" and self.sort_column == "ext":
+                label = f"Назва (тип {arrow})"
+            elif col == self.sort_column:
+                label = f"{title} {arrow}"
+            else:
+                label = title
+            self.tree.heading(col, text=label)
+
+        if self.sort_column in SORT_MODE_LABELS:
+            self.sort_mode_var.set(SORT_MODE_LABELS[self.sort_column])
+        self.btn_sort_dir.config(text=arrow)
+
+    def _on_sort_combobox_selected(self, event=None):
+        self.activate()
+        chosen = LABEL_TO_SORT_MODE.get(self.sort_mode_var.get(), "name")
+        if chosen != self.sort_column:
+            self.sort_column = chosen
+            self.sort_reverse = chosen in DESCENDING_BY_DEFAULT_COLS
+        self.render_file_tree(preserve_selection=True)
+
+    def toggle_sort_direction(self):
+        self.activate()
+        self.sort_reverse = not self.sort_reverse
+        self.render_file_tree(preserve_selection=True)
+
     def sort_by(self, column):
         self.activate()
         if self.sort_column == column:
             self.sort_reverse = not self.sort_reverse
         else:
             self.sort_column = column
-            self.sort_reverse = False
+            self.sort_reverse = column in DESCENDING_BY_DEFAULT_COLS
         self.render_file_tree(preserve_selection=True)
 
     def get_selected_items(self):
@@ -1185,6 +1254,10 @@ class ADBFileBrowserApp:
         self.root.bind("<Control-R>", lambda e: self.active_pane.refresh())
         self.root.bind("<Control-i>", lambda e: self.open_space_analyzer())
         self.root.bind("<Control-I>", lambda e: self.open_space_analyzer())
+        self.root.bind("<Control-F3>", lambda e: (self.active_pane.sort_by("name"), "break")[1])
+        self.root.bind("<Control-F4>", lambda e: (self.active_pane.sort_by("ext"), "break")[1])
+        self.root.bind("<Control-F5>", lambda e: (self.active_pane.sort_by("date"), "break")[1])
+        self.root.bind("<Control-F6>", lambda e: (self.active_pane.sort_by("size"), "break")[1])
 
     def _on_tab_key(self, event):
         target = self.right_pane if self.active_pane == self.left_pane else self.left_pane
