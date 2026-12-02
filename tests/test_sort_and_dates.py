@@ -1,5 +1,8 @@
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import tkinter as tk
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -9,6 +12,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from adb_client import (
     DATE_FILTER_OPTIONS,
+    build_phone_cp_cmd,
+    build_phone_ls_cmd,
     matches_date_filter,
     natural_sort_key,
     parse_ls_datetime,
@@ -19,8 +24,19 @@ from adb_files_copy import ADBFileBrowserApp
 from transfer import DummyLocalPane, TransferEngine
 
 
+def _find_posix_sh():
+    for candidate in (
+        shutil.which("sh"),
+        r"C:\Program Files\Git\bin\sh.exe",
+        r"C:\Program Files\Git\usr\bin\sh.exe",
+    ):
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 class TestTimestampPreservation(unittest.TestCase):
-    def test_phone_to_phone_copy_uses_preserve_timestamps_with_fallback(self):
+    def test_phone_to_phone_copy_probes_preserve_without_or_fallback(self):
         popen_cmds = []
 
         def fake_popen(cmd, poll_fn, prog_cb, poll_interval=0.12, cwd=None, startupinfo=None):
@@ -46,8 +62,9 @@ class TestTimestampPreservation(unittest.TestCase):
         self.assertEqual((ok, skipped, deleted), (1, 0, 0))
         self.assertEqual(len(popen_cmds), 1)
         shell_arg = popen_cmds[0][-1]
-        self.assertIn("cp --preserve=timestamps", shell_arg)
-        self.assertIn("2>/dev/null || cp ", shell_arg)
+        self.assertIn('case "$(cp --help 2>&1)" in', shell_arg)
+        self.assertIn("cp --preserve=timestamps -f", shell_arg)
+        self.assertNotIn("2>/dev/null || cp ", shell_arg)
 
         # Також перевіряємо допоміжне копіювання відсутніх файлів при move на телефоні
         shell_cmds = []
@@ -55,7 +72,7 @@ class TestTimestampPreservation(unittest.TestCase):
         def fake_run_adb(args, device_id=None, timeout=20, strip_output=False):
             if args and args[0] == "shell":
                 shell_cmds.append(args[1])
-            return 1, "", ""  # [ -e dst ] -> 1 (не існує), далі cp
+            return 0, "", ""
 
         with patch("transfer.run_adb", side_effect=fake_run_adb):
             engine._phone_copy_missing(
@@ -64,7 +81,98 @@ class TestTimestampPreservation(unittest.TestCase):
             )
         cp_missing = [c for c in shell_cmds if "cp --preserve=timestamps" in c]
         self.assertEqual(len(cp_missing), 1)
-        self.assertIn("2>/dev/null || cp ", cp_missing[0])
+        self.assertIn("if [ ! -e '/sdcard/b.jpg' ] && [ ! -L '/sdcard/b.jpg' ]; then", cp_missing[0])
+        self.assertNotIn("2>/dev/null || cp ", cp_missing[0])
+
+    def test_phone_ls_and_cp_commands_never_run_twice_or_hide_errors(self):
+        sh_exe = _find_posix_sh()
+        if not sh_exe:
+            self.skipTest("POSIX sh не знайдено для перевірки shell-логіки")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            posix_tmp = tmpdir.replace("\\", "/")
+
+            # 1. ls підтримує --full-time, але реальний лістинг частково падає (зник тимчасовий файл):
+            #    повинен викликатися РІВНО ОДИН раз, без дублювання виводу та зі збереженням stderr.
+            ls_cmd = build_phone_ls_cmd(posix_tmp)
+            ls_script = (
+                "ls() {\n"
+                "  if [ \"$1\" = \"-d\" ] && [ \"$2\" = \"--full-time\" ]; then return 0; fi\n"
+                "  echo \"CALL:$*\"\n"
+                "  echo \"ls: vanished.tmp: No such file or directory\" >&2\n"
+                "  return 1\n"
+                "}\n"
+                + ls_cmd
+            )
+            res = subprocess.run([sh_exe, "-c", ls_script], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(res.stdout.strip().splitlines(), ["CALL:-la --full-time"])
+            self.assertIn("vanished.tmp", res.stderr)
+
+            # 2. Старий ls без --full-time: запускає лише `ls -la`.
+            ls_old_script = (
+                "ls() {\n"
+                "  if [ \"$1\" = \"-d\" ] && [ \"$2\" = \"--full-time\" ]; then return 1; fi\n"
+                "  echo \"CALL:$*\"\n"
+                "  return 0\n"
+                "}\n"
+                + ls_cmd
+            )
+            res_old = subprocess.run([sh_exe, "-c", ls_old_script], capture_output=True, text=True)
+            self.assertEqual(res_old.returncode, 0)
+            self.assertEqual(res_old.stdout.strip().splitlines(), ["CALL:-la"])
+
+            # 3. cp підтримує --preserve, але падає через нестачу місця:
+            #    не запускається вдруге та не ховає stderr.
+            cp_cmd = build_phone_cp_cmd("/sdcard/src.mp4", "/sdcard/dst/", flags="-f")
+            cp_script = (
+                "cp() {\n"
+                "  if [ \"$1\" = \"--help\" ]; then echo 'usage: cp [--preserve=motcxa]'; return 0; fi\n"
+                "  echo \"CALL:$*\"\n"
+                "  echo \"cp: No space left on device\" >&2\n"
+                "  return 1\n"
+                "}\n"
+                + cp_cmd
+            )
+            res_cp = subprocess.run([sh_exe, "-c", cp_script], capture_output=True, text=True)
+            self.assertNotEqual(res_cp.returncode, 0)
+            self.assertEqual(
+                res_cp.stdout.strip().splitlines(),
+                ["CALL:--preserve=timestamps -f /sdcard/src.mp4 /sdcard/dst/"],
+            )
+            self.assertIn("No space left on device", res_cp.stderr)
+
+            # 4. Старий cp без --preserve: запускає звичайний cp один раз.
+            cp_old_script = (
+                "cp() {\n"
+                "  if [ \"$1\" = \"--help\" ]; then echo 'usage: cp [-rfp] SRC DST'; return 0; fi\n"
+                "  echo \"CALL:$*\"\n"
+                "  return 0\n"
+                "}\n"
+                + cp_cmd
+            )
+            res_cp_old = subprocess.run([sh_exe, "-c", cp_old_script], capture_output=True, text=True)
+            self.assertEqual(res_cp_old.returncode, 0)
+            self.assertEqual(
+                res_cp_old.stdout.strip().splitlines(),
+                ["CALL:-f /sdcard/src.mp4 /sdcard/dst/"],
+            )
+
+            # 5. skip_if_exists=True не чіпає існуючий файл.
+            existing = os.path.join(tmpdir, "exists.jpg")
+            with open(existing, "wb") as f:
+                f.write(b"OK")
+            cp_skip_cmd = build_phone_cp_cmd("/sdcard/a.jpg", existing.replace("\\", "/"), skip_if_exists=True)
+            cp_skip_script = (
+                "cp() {\n"
+                "  echo \"SHOULD_NOT_RUN\"\n"
+                "  return 1\n"
+                "}\n"
+                + cp_skip_cmd
+            )
+            res_skip = subprocess.run([sh_exe, "-c", cp_skip_script], capture_output=True, text=True)
+            self.assertEqual(res_skip.returncode, 0)
+            self.assertEqual(res_skip.stdout.strip(), "")
 
 
 class TestNumericMtimeAndSorting(unittest.TestCase):
@@ -278,7 +386,8 @@ class TestUiSortAndDateFilterHeadless(unittest.TestCase):
 
         self.assertEqual(len(captured_cmds), 1)
         self.assertEqual(captured_cmds[0][0], "shell")
-        self.assertIn("ls -la --full-time 2>/dev/null || ls -la", captured_cmds[0][1])
+        self.assertIn("if ls -d --full-time . >/dev/null 2>&1; then ls -la --full-time; else ls -la; fi", captured_cmds[0][1])
+        self.assertNotIn("2>/dev/null || ls -la", captured_cmds[0][1])
 
 
 if __name__ == "__main__":

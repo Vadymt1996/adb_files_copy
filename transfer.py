@@ -7,6 +7,7 @@ from collections import deque
 
 from adb_client import (
     adb_quote,
+    build_phone_cp_cmd,
     collect_phone_folder_tree,
     ensure_phone_dirs,
     format_eta,
@@ -428,11 +429,7 @@ class TransferEngine:
         for src, dst in pairs:
             if self.abort_transfer:
                 raise InterruptedError("Операцію скасовано")
-            q_src, q_dst = adb_quote(src), adb_quote(dst)
-            cp_cmd = (
-                f"[ -e {q_dst} ] || [ -L {q_dst} ] || "
-                f"cp --preserve=timestamps {q_src} {q_dst} 2>/dev/null || cp {q_src} {q_dst}"
-            )
+            cp_cmd = build_phone_cp_cmd(src, dst, skip_if_exists=True)
             run_adb(["shell", cp_cmd], device_id=device_id, timeout=600)
 
     def execute_transfer(
@@ -826,11 +823,9 @@ class TransferEngine:
                         deleted_count += 1
                         ok = True
                     else:
-                        q_src = adb_quote(src_path)
-                        q_dst = adb_quote(f"{dst_dir.rstrip('/')}/")
                         poll_int_phone = 1.0 if ":" in dev_str else 0.5
                         flag = "-rf" if is_folder else "-f"
-                        cp_shell = f"cp --preserve=timestamps {flag} {q_src} {q_dst} 2>/dev/null || cp {flag} {q_src} {q_dst}"
+                        cp_shell = build_phone_cp_cmd(src_path, f"{dst_dir.rstrip('/')}/", flags=flag)
                         cmd = ["adb", "-s", dev_str, "shell", cp_shell]
                         max_seen = 0
                         use_cp_poll = is_folder or expected_size >= 4 * 1024 * 1024

@@ -95,6 +95,39 @@ def adb_quote(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
+def build_phone_ls_cmd(path: str) -> str:
+    """Будує shell-команду лістингу папки на Android без ризику дублювання через `||`.
+
+    Спершу окремо перевіряється підтримка `--full-time` на `.`, після чого виконується
+    лише ОДНА команда (`ls -la --full-time` або `ls -la`) зі збереженням stderr і коду виходу.
+    """
+    q_path = adb_quote(path)
+    return (
+        f"cd {q_path} && "
+        f"if ls -d --full-time . >/dev/null 2>&1; then ls -la --full-time; else ls -la; fi"
+    )
+
+
+def build_phone_cp_cmd(src_path: str, dst_path: str, flags: str = "", skip_if_exists: bool = False) -> str:
+    """Будує shell-команду копіювання на Android зі збереженням mtime без повторного запуску при помилці.
+
+    Підтримка `--preserve` перевіряється окремо через `cp --help`, тож фактичне копіювання
+    виконується рівно один раз і повертає справжній stderr без `2>/dev/null`.
+    """
+    q_src = adb_quote(src_path)
+    q_dst = adb_quote(dst_path)
+    flag_part = f" {flags.strip()}" if flags and flags.strip() else ""
+    cp_block = (
+        f'case "$(cp --help 2>&1)" in '
+        f"*--preserve*) cp --preserve=timestamps{flag_part} {q_src} {q_dst} ;; "
+        f"*) cp{flag_part} {q_src} {q_dst} ;; "
+        f"esac"
+    )
+    if skip_if_exists:
+        return f"if [ ! -e {q_dst} ] && [ ! -L {q_dst} ]; then {cp_block}; fi"
+    return cp_block
+
+
 def make_startupinfo():
     """Створює STARTUPINFO для приховування консольних вікон adb.exe на Windows"""
     if os.name == "nt":

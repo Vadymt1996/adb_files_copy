@@ -13,6 +13,7 @@ from adb_client import (
     DATE_FILTER_OPTIONS,
     FILE_CATEGORIES,
     adb_quote,
+    build_phone_ls_cmd,
     extract_entry_mtime,
     format_size,
     get_file_icon,
@@ -544,9 +545,8 @@ class FilePane:
         self._apply_directory(path, entries, req_id)
 
     def _fetch_phone_directory(self, path, req_id=None, device_id=None):
-        quoted_path = adb_quote(path)
         ret, stdout, stderr = self.app.execute_adb(
-            ["shell", f"cd {quoted_path} && (ls -la --full-time 2>/dev/null || ls -la)"],
+            ["shell", build_phone_ls_cmd(path)],
             device_id=device_id,
             timeout=20
         )
